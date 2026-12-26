@@ -1,0 +1,75 @@
+name: Build BlockWorld3D
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          set -e
+          # devkitPro's server often blocks GitHub (403), and the image already has most libraries
+          dkp-pacman -Q 3ds-libpng 3ds-zlib || dkp-pacman -Sy --noconfirm --needed 3ds-libpng 3ds-zlib
+          rm -f /etc/apt/sources.list.d/*devkitpro*
+          apt-get update
+          apt-get install -y build-essential cmake git sox imagemagick zip qrencode
+          git clone --depth 1 --branch makerom-v0.18.3 https://github.com/3DSGuy/Project_CTR.git /tmp/ctr
+          make -C /tmp/ctr/makerom deps
+          make -C /tmp/ctr/makerom
+          cp /tmp/ctr/makerom/bin/makerom /usr/local/bin/
+          git clone --depth 1 https://github.com/carstene1ns/3ds-bannertool.git /tmp/banner
+          cmake -S /tmp/banner -B /tmp/banner/build
+          cmake --build /tmp/banner/build
+          cp "$(find /tmp/banner/build -name bannertool -type f | head -n 1)" /usr/local/bin/
+
+      - name: Build 3dsx and cia
+        run: |
+          set -e
+          export PATH="$DEVKITPRO/tools/bin:$DEVKITARM/bin:$PATH"
+          make
+          convert -size 256x128 gradient:'#4aa8ff-#4caf50' banner.png
+          sox -n -r 22050 -c 2 -b 16 silent.wav trim 0 1
+          bannertool makebanner -i banner.png -a silent.wav -o banner.bnr
+          for n in $(seq 1 125); do echo "    Svc$n: $n" >> app.rsf; done
+          makerom -f cia -o BlockWorld3D.cia -target t -elf BlockWorld3D.elf -rsf app.rsf \
+            -icon BlockWorld3D.smdh -banner banner.bnr -exefslogo
+
+      - name: Zip example mods
+        run: |
+          mkdir -p out/mods
+          for d in examples/*/; do
+            [ -d "$d" ] || continue
+            (cd "$d" && zip -r "../../out/mods/$(basename "$d").zip" .)
+          done
+          cp BlockWorld3D.3dsx BlockWorld3D.cia BlockWorld3D.elf out/
+
+      - name: Make QR code for FBI
+        run: |
+          qrencode -s 8 -o out/qr.png "https://github.com/${{ github.repository }}/releases/latest/download/BlockWorld3D.cia"
+
+      - name: Publish release
+        if: github.ref_name == github.event.repository.default_branch
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.3.${{ github.run_number }}
+          name: BlockWorld3D v0.3.${{ github.run_number }}
+          make_latest: true
+          files: |
+            out/BlockWorld3D.cia
+            out/BlockWorld3D.3dsx
+            out/qr.png
+          body: |
+            Scan with FBI (Remote Install > Scan QR Code):
+
+            ![QR](https://github.com/${{ github.repository }}/releases/download/v0.3.${{ github.run_number }}/qr.png)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BlockWorld3D
+          path: out/
