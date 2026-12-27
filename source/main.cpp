@@ -1,0 +1,815 @@
+#include <3ds.h>
+#include <citro2d.h>
+#include <sys/stat.h>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <cmath>
+#include <cstdlib>
+#include <algorithm>
+#include "world.h"
+#include "mods.h"
+#include "skin.h"
+#include "music.h"
+#include "playcoins.h"
+
+#define DIR "sdmc:/3ds/BlockWorld3D"
+#define MAXW 32
+#define RGB(r, g, b) C2D_Color32(r, g, b, 255)
+
+struct World { char name[25]; char date[12]; int mode; unsigned seed; int diff; int noMods; int shader; }; // shader: 0 = Market choice, 1 = off, 2+ = pack
+static World worlds[MAXW];
+static int count = 0;
+static C2D_TextBuf buf;
+
+static void save() {
+    FILE *f = fopen(DIR "/worlds.txt", "w");
+    if (!f) return;
+    for (int i = 0; i < count; i++)
+        fprintf(f, "%d|%s|%u|%s\n", worlds[i].mode + (worlds[i].diff + 1) * 10 + worlds[i].noMods * 100 + worlds[i].shader * 1000, worlds[i].date, worlds[i].seed, worlds[i].name);
+    fclose(f);
+}
+static void load() {
+    FILE *f = fopen(DIR "/worlds.txt", "r");
+    if (!f) return;
+    char line[96];
+    while (count < MAXW && fgets(line, sizeof(line), f)) {
+        World &w = worlds[count];
+        if (sscanf(line, "%d|%11[^|]|%u|%24[^\n]", &w.mode, w.date, &w.seed, w.name) == 4) {
+            w.shader = w.mode / 1000;
+            if (w.shader < 0 || w.shader > 6) w.shader = 0;
+            w.noMods = (w.mode / 100) % 10 ? 1 : 0;
+            w.mode %= 100;
+            w.diff = w.mode >= 10 ? w.mode / 10 - 1 : 2; // old saves = Normal
+            if (w.diff < 0 || w.diff > 3) w.diff = 2;
+            w.mode %= 10;
+            count++;
+        }
+    }
+    fclose(f);
+}
+
+static void text(const char *s, float x, float y, float size, u32 color, bool center = false) {
+    C2D_Text t;
+    C2D_TextBufClear(buf);
+    C2D_TextParse(&t, buf, s);
+    C2D_TextOptimize(&t);
+    C2D_DrawText(&t, C2D_WithColor | (center ? C2D_AlignCenter : C2D_AlignLeft), x, y, 0, size, size, color);
+}
+static void rect(float x, float y, float w, float h, u32 c) { C2D_DrawRectSolid(x, y, 0, w, h, c); }
+static void button(float x, float y, float w, float h, u32 fill, u32 edge, const char *label, u32 ink = RGB(255, 255, 255)) {
+    rect(x, y, w, h, edge);
+    rect(x + 2, y + 2, w - 4, h - 4, fill);
+    text(label, x + w / 2, y + h / 2 - 8, 0.55f, ink, true);
+}
+static bool hit(const touchPosition &t, int x, int y, int w, int h) {
+    return t.px >= x && t.px < x + w && t.py >= y && t.py < y + h;
+}
+
+// Keyboard. Returns the button pressed: 0 = left, 1 = middle, 2 = right
+static int ask(char *out, const char *hint, const char *left, const char *mid, const char *right) {
+    SwkbdState kb;
+    char typed[25];
+    swkbdInit(&kb, SWKBD_TYPE_NORMAL, mid ? 3 : 2, 24);
+    swkbdSetHintText(&kb, hint);
+    swkbdSetInitialText(&kb, out);
+    swkbdSetButton(&kb, SWKBD_BUTTON_LEFT, left, false);
+    if (mid) swkbdSetButton(&kb, SWKBD_BUTTON_MIDDLE, mid, true);
+    swkbdSetButton(&kb, SWKBD_BUTTON_RIGHT, right, true);
+    SwkbdButton b = swkbdInputText(&kb, typed, sizeof(typed));
+    if (b != SWKBD_BUTTON_LEFT && typed[0]) strcpy(out, typed);
+    return b == SWKBD_BUTTON_RIGHT ? 2 : b == SWKBD_BUTTON_MIDDLE ? 1 : 0;
+}
+static void today(char *out) {
+    time_t now = time(nullptr);
+    strftime(out, 12, "%m/%d/%y", localtime(&now));
+}
+static int createWorld(const char *name, int mode, int diff, bool mods, int shader, unsigned seed) {
+    if (count >= MAXW) return 0;
+    memmove(worlds + 1, worlds, count * sizeof(World)); // newest first
+    World &w = worlds[0];
+    strcpy(w.name, name);
+    today(w.date);
+    w.mode = mode;
+    w.diff = diff;
+    w.noMods = !mods;
+    w.shader = shader + 1;
+    w.seed = seed; // the world shown in the photo
+    count++;
+    save();
+    return 1;
+}
+static void editWorld(int i) {
+    char name[25];
+    strcpy(name, worlds[i].name);
+    int b = ask(name, "Rename or delete", "Cancel", "Delete", "Rename");
+    if (b == 2) strcpy(worlds[i].name, name);
+    if (b == 1) {
+        char yes[25] = "";
+        if (ask(yes, "Delete this world for good?", "No", nullptr, "Delete") != 2) return;
+        memmove(worlds + i, worlds + i + 1, (count - i - 1) * sizeof(World));
+        count--;
+    }
+    if (b) save();
+}
+
+// 5x7 block letters
+static const char *glyph(char c) {
+    switch (c) {
+        case 'B': return "11110100011000111110100011000111110";
+        case 'L': return "10000100001000010000100001000011111";
+        case 'O': return "01110100011000110001100011000101110";
+        case 'C': return "01111100001000010000100001000001111";
+        case 'K': return "10001100101010011000101001001010001";
+        case 'W': return "10001100011000110101101011010101010";
+        case 'R': return "11110100011000111110101001001010001";
+        case 'D': return "11110100011000110001100011000111110";
+    }
+    return nullptr;
+}
+static void title(const char *s, float x, float y, float px, u32 color) {
+    for (; *s; s++, x += 6 * px) {
+        const char *g = glyph(*s);
+        if (!g) continue;
+        for (int i = 0; i < 35; i++)
+            if (g[i] == '1') rect(x + (i % 5) * px, y + (i / 5) * px, px, px, color);
+    }
+}
+// ---- 3D title panorama: you stand in a cherry grove and slowly turn around ----
+// The 360 degree view is ray traced once at startup, then scrolled, so it runs smoothly.
+#define PW 1024
+#define PH 128
+#define WS 96
+#define WH 32
+static u8 land[WS][WH][WS]; // 0 air, 1 grass, 2 dirt, 3 trunk, 4 blossom
+
+static u32 hsh(int a, int b, int c) {
+    u32 h = a * 374761393u + b * 668265263u + c * 2147483647u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return h ^ (h >> 16);
+}
+static int ground(int x, int z) {
+    float d = sqrtf((x - 48.0f) * (x - 48.0f) + (z - 48.0f) * (z - 48.0f));
+    if (d < 22) return 6;                                               // flat meadow so whole trees show
+    float h = 6 + 2 * sinf(x * 0.13f + 1) + 1.5f * cosf(z * 0.11f) + 1;
+    if (z > 48 && abs(x - 48) < (z - 48) / 2) h = 5;                     // open valley toward the sunset
+    return h < 5 ? 5 : (int)h;
+}
+static void plantTree(int x, int z) {
+    int base = ground(x, z) + 1, top = base + 3 + hsh(x, z, 3) % 2;
+    for (int y = base; y <= top; y++) land[x][y][z] = 3;
+    for (int a = -3; a <= 3; a++)
+        for (int b = -1; b <= 2; b++)
+            for (int c = -3; c <= 3; c++) {
+                int px = x + a, py = top + b, pz = z + c;
+                if (a * a + c * c + b * b * 4 > 9 + (int)(hsh(px, py, pz) % 4) || land[px][py][pz]) continue;
+                land[px][py][pz] = 4;
+            }
+}
+static void buildLand() {
+    for (int x = 0; x < WS; x++)
+        for (int z = 0; z < WS; z++)
+            for (int y = 0; y <= ground(x, z); y++) land[x][y][z] = y == ground(x, z) ? 1 : 2;
+    for (int i = 0; i < 8; i++) {                                       // ring of trees around you
+        float ang = (i + 0.5f) * 0.785398f, r = i % 2 ? 16 : 13;
+        plantTree((int)(48.5f + sinf(ang) * r), (int)(48.5f + cosf(ang) * r));
+    }
+    for (int gx = 5; gx < WS - 8; gx += 9)                               // forest further away
+        for (int gz = 5; gz < WS - 8; gz += 9) {
+            int x = gx + hsh(gx, gz, 1) % 4, z = gz + hsh(gx, gz, 2) % 4;
+            if ((x - 48) * (x - 48) + (z - 48) * (z - 48) < 576) continue;
+            if (z > 48 && abs(x - 48) < (z - 48) / 2 + 3) continue;
+            plantTree(x, z);
+        }
+    for (int x = 40; x <= 57; x++)                                      // pond toward the sunset
+        for (int z = 54; z <= 68; z++)
+            if ((x - 48) * (x - 48) + (z - 61) * (z - 61) * 2 < 75) {
+                for (int y = 7; y < WH; y++) land[x][y][z] = 0;
+                land[x][6][z] = 5;
+            }
+}
+static float mix(float a, float b, float t) { return a + (b - a) * t; }
+// is something between this point and the sun?
+static bool inShadow(float x, float y, float z) {
+    for (int i = 0; i < 40; i++) {
+        x -= 0.2f; y += 0.27f; z += 0.4f;
+        if (x < 0 || y >= WH || z >= WS) return false;
+        int b = land[(int)x][(int)y][(int)z];
+        if (b && b != 5) return true;
+    }
+    return false;
+}
+// color seen along one ray from o
+static void trace(const float *o, float dx, float dy, float dz, float *out, bool mirror) {
+    float d[3] = {dx, dy, dz}, next[3], delta[3];
+    int p[3], step[3];
+    for (int i = 0; i < 3; i++) {
+        p[i] = (int)o[i];
+        step[i] = d[i] < 0 ? -1 : 1;
+        delta[i] = fabsf(d[i]) < 1e-5f ? 1e9f : fabsf(1 / d[i]);
+        next[i] = (d[i] < 0 ? o[i] - p[i] : p[i] + 1 - o[i]) * delta[i];
+    }
+    // sky: blue above, orange near the horizon, brightest toward the sun
+    float flat = sqrtf(dx * dx + dz * dz), up = dy / flat;
+    float west = 0.5f + 0.5f * dz / flat;
+    float t = up < 0 ? 1 : up > 0.3f ? 0 : 1 - up / 0.3f;
+    t *= t;
+    float sky[3] = {mix(88, mix(190, 250, west), t), mix(112, mix(140, 128, west), t), mix(178, mix(165, 70, west), t)};
+    for (int i = 0; i < 3; i++) out[i] = sky[i];
+    if (dz > 0 && fabsf(dx / dz) < 0.09f && fabsf(up - 0.1f) < 0.07f) { out[0] = 255; out[1] = 232; out[2] = 160; } // sun
+    else if (up > 0.08f) {                                              // blocky clouds
+        float k = 30 / up;
+        int cx = (int)floorf(dx / flat * k / 9), cz = (int)floorf(dz / flat * k / 9);
+        if (hsh(cx, cz, 9) % 6 == 0 && k < 220) { out[0] = 226; out[1] = 196; out[2] = 206; }
+    }
+    float glow = (dz / flat - 0.6f) / 0.4f - fabsf(up - 0.1f) * 2;      // halo around the sun
+    if (glow > 0) { glow *= glow; out[0] += (255 - out[0]) * glow * 0.7f; out[1] += (200 - out[1]) * glow * 0.6f; }
+    for (int n = 0; n < 160; n++) {
+        int a = next[0] < next[1] ? (next[0] < next[2] ? 0 : 2) : (next[1] < next[2] ? 1 : 2);
+        float dist = next[a];
+        p[a] += step[a];
+        next[a] += delta[a];
+        if (p[0] < 0 || p[0] >= WS || p[1] < 0 || p[1] >= WH || p[2] < 0 || p[2] >= WS) break;
+        int b = land[p[0]][p[1]][p[2]];
+        if (!b) continue;
+        float hx = o[0] + dx * dist, hy = o[1] + dy * dist, hz = o[2] + dz * dist;
+        int u = (int)((a == 0 ? hz : hx) * 8), v = (int)((a == 1 ? hz : hy) * 8);
+        u32 r = hsh(u, v, b + a * 7);
+        int col[3] = {106, 152, 70};
+        if (b == 1 && !(a == 1 && step[1] < 0) && !(hy - floorf(hy) > 0.75f)) b = 2; // grass sides
+        if (b == 1 && hsh(u / 2, v / 2, 5) % 11 == 0) { col[0] = 240; col[1] = 170; col[2] = 212; } // fallen blossom
+        if (b == 2) { col[0] = 122; col[1] = 84; col[2] = 58; }
+        if (b == 3) { col[0] = 66; col[1] = 40; col[2] = 44; }
+        if (b == 4) { col[0] = 226; col[1] = 138; col[2] = 184; if (r % 7 == 0) { col[0] = 255; col[1] = 196; col[2] = 224; } }
+        float light = (a == 1 ? (step[1] < 0 ? 1.0f : 0.55f) : a == 0 ? 0.8f : 0.68f) * (0.86f + r % 16 / 100.0f);
+        float warm[3] = {1.18f, 1.04f, 0.86f}, cool[3] = {0.82f, 0.76f, 0.86f};
+        bool dark = inShadow(hx - dx * 0.02f, hy - dy * 0.02f, hz - dz * 0.02f);
+        for (int i = 0; i < 3; i++) col[i] = (int)fminf(255, col[i] * (dark ? cool[i] : warm[i]));
+        float fog = dist > 18 ? (dist - 18) / 42 : 0;
+        if (fog > 0.85f) fog = 0.85f;
+        for (int i = 0; i < 3; i++) out[i] = mix(fminf(255, col[i] * light), sky[i], fog);
+        if (b == 5 && mirror && a == 1) {                               // water reflects, with ripples
+            float from[3] = {hx, hy + 0.01f, hz}, back[3];
+            float wave = 0.012f * sinf(hx * 5 + hz * 3) + 0.008f * sinf(hz * 9);
+            trace(from, dx + wave, -dy + wave, dz, back, false);
+            const float tint[3] = {40, 80, 130};
+            for (int i = 0; i < 3; i++) out[i] = mix(tint[i], back[i], 0.7f);
+        }
+        break;
+    }
+}
+static u16 panoPixel(int x, int y) {
+    float ang = x * 6.2831853f / PW, f = PW / 6.2831853f;
+    const float eye[3] = {48.5f, 9.6f, 48.5f};
+    float c[3];
+    trace(eye, sinf(ang), (68 - y) / f, cosf(ang), c, true);
+    float edge = 1 - 0.18f * ((y - 60) / 60.0f) * ((y - 60) / 60.0f);    // soft darkening top and bottom
+    return ((int)(c[0] * edge) >> 3) << 11 | ((int)(c[1] * edge) >> 2) << 5 | (int)(c[2] * edge) >> 3;
+}
+static C3D_Tex pano;
+static void buildPanorama() {
+    buildLand();
+    C3D_TexInit(&pano, PW, PH, GPU_RGB565);
+    C3D_TexSetFilter(&pano, GPU_NEAREST, GPU_NEAREST);
+    u16 *tex = (u16 *)pano.data;
+    for (int y = 0; y < PH; y++)
+        for (int x = 0; x < PW; x++) { // 3DS textures are stored in 8x8 tiles in Z order
+            int m = (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 | (x & 4) << 2 | (y & 4) << 3;
+            tex[((y >> 3) * (PW >> 3) + (x >> 3)) * 64 + m] = panoPixel(x, y);
+        }
+    C3D_TexFlush(&pano);
+}
+static void scene(int frame) {
+    static const Tex3DS_SubTexture sub = {PW, 120, 0, 1, 1, 1 - 120.0f / PH};
+    C2D_Image img = {&pano, &sub};
+    float x = -fmodf(frame * 0.7f, PW * 2.0f);
+    C2D_DrawImageAt(img, x, 0, 0, nullptr, 2, 2);
+    C2D_DrawImageAt(img, x + PW * 2, 0, 0, nullptr, 2, 2); // wraps around
+    for (int i = 0; i < 22; i++) {                                      // drifting petals
+        float px = (i * 97 + frame / 2) % 400, py = (i * 53 + frame / 3) % 240;
+        rect(px, py, 3, 3, RGB(255, 190, 220));
+    }
+}
+
+static void woodButton(float x, float y, float w, float h, bool on, const char *label) {
+    rect(x, y, w, h, on ? RGB(255, 224, 130) : RGB(72, 46, 32));
+    rect(x + 3, y + 3, w - 6, h - 6, on ? RGB(198, 142, 88) : RGB(166, 116, 72));
+    rect(x + 3, y + h / 2, w - 6, 1, RGB(132, 90, 56));            // plank seam
+    rect(x + 6, y + 6, 3, 3, RGB(92, 60, 40));                     // nails
+    rect(x + w - 9, y + h - 9, 3, 3, RGB(92, 60, 40));
+    text(label, x + w / 2 + 1, y + h / 2 - 7, 0.55f, RGB(72, 46, 32), true);
+    text(label, x + w / 2, y + h / 2 - 8, 0.55f, RGB(255, 244, 220), true);
+}
+
+// Marketplace: shaders bought with Play Coins, plus the free outfits
+static u32 lit(const Shader &fx, int r, int g, int b) { // a color as it looks under a shader's light
+    int c[3] = {r * fx.v[0] / 100, g * fx.v[1] / 100, b * fx.v[2] / 100};
+    for (int i = 0; i < 3; i++) if (c[i] > 255) c[i] = 255;
+    return RGB(c[0], c[1], c[2]);
+}
+// little blocky landscape in a shader's colors
+static void landscape(float x, float y, float w, float h, const Shader &fx) {
+    for (int i = 0; i < 8; i++) {                                       // sky fading into the horizon
+        int c[3];
+        for (int k = 0; k < 3; k++) c[k] = fx.v[3 + k] + (fx.v[6 + k] - fx.v[3 + k]) * i / 7;
+        rect(x, y + i * h / 10, w, h / 10 + 1, RGB(c[0], c[1], c[2]));
+    }
+    rect(x + w * 0.70f, y + h * 0.18f, h * 0.18f, h * 0.18f, fx.v[2] > 110 ? RGB(235, 238, 255) : RGB(255, 240, 170));
+    for (int i = 0; i < 12; i++) {                                      // hills
+        float top = h * (0.62f - ((i * 5) % 7) * 0.025f);
+        rect(x + i * w / 12, y + top, w / 12 + 1, h - top, lit(fx, 86, 142, 70));
+    }
+    rect(x, y + h * 0.76f, w, h * 0.24f, lit(fx, 112, 176, 78));
+    rect(x + w * 0.42f, y + h * 0.84f, w * 0.38f, h * 0.16f, lit(fx, 70, 130, 210)); // pond
+    for (int i = 0; i < 2; i++) {                                       // cherry trees
+        float tx = x + w * (i ? 0.84f : 0.2f), u = h * (i ? 0.08f : 0.1f), base = y + h * 0.82f;
+        rect(tx - u * 0.35f, base - u * 3, u * 0.7f, u * 3, lit(fx, 100, 66, 50));
+        rect(tx - u * 2, base - u * 4.6f, u * 4, u * 2, lit(fx, 236, 146, 186));
+        rect(tx - u * 1.2f, base - u * 5.6f, u * 2.4f, u, lit(fx, 252, 180, 210));
+    }
+}
+// each shader gets its own decorations, so its banner is easy to tell apart
+static void packArt(float x, float y, float w, float h, const Shader &fx) {
+    landscape(x, y, w, h, fx);
+    int id = (int)(&fx - shaderPacks);
+    float u = h / 28; // one "pixel" of the decorations
+    auto at = [&](float px, float py, float pw, float ph, u32 c) { rect(x + w * px, y + h * py, u * pw, u * ph, c); };
+    const u32 white = RGB(255, 255, 255), pink = RGB(255, 170, 215), yellow = RGB(255, 225, 100);
+    if (id == 0) {          // Golden Hour: a big setting sun with rays
+        at(.42f, .30f, 8, 8, RGB(255, 190, 60));
+        at(.42f, .30f, 6, 6, yellow);
+        for (int i = 0; i < 3; i++) { at(.30f, .32f + i * .09f, 4, 1, yellow); at(.58f, .32f + i * .09f, 4, 1, yellow); }
+    } else if (id == 1) {   // Dreamy Blossom: falling petals
+        for (int i = 0; i < 14; i++) at((i * 37 % 97) / 100.0f, (i * 53 % 71) / 100.0f, 2, 1.3f, i % 2 ? pink : white);
+    } else if (id == 2) {   // Mint Morning: a blocky rainbow
+        const u32 bow[4] = {RGB(240, 110, 110), yellow, RGB(120, 210, 130), RGB(110, 160, 240)};
+        for (int i = 0; i < 4; i++) {
+            float top = .14f + i * .06f, side = .26f + i * .03f;
+            rect(x + w * side, y + h * top, w * (1 - 2 * side), h * .06f, bow[i]);
+            rect(x + w * side, y + h * top, w * .03f, h * (.6f - top), bow[i]);
+            rect(x + w * (.97f - side), y + h * top, w * .03f, h * (.6f - top), bow[i]);
+        }
+    } else if (id >= 3) {   // Moonlight and Daydream: crescent and twinkling stars
+        rect(x + w * .70f - h * .07f, y + h * .13f, h * .18f, h * .18f, RGB(fx.v[3], fx.v[4], fx.v[5]));
+        for (int i = 0; i < 12; i++) {
+            float px = (i * 41 % 93) / 100.0f, py = (i * 29 % 43) / 100.0f;
+            at(px, py, 1, 1, white);
+            if (i % 4 == 0) { rect(x + w * px - u, y + h * py, u * 3, u, white); rect(x + w * px, y + h * py - u, u, u * 3, white); }
+        }
+        for (int i = 0; id == 4 && i < 3; i++) { // Daydream: fluffy pink clouds
+            float px = .06f + i * .32f, py = .42f + (i % 2) * .1f;
+            at(px, py, 11, 3, pink);
+            rect(x + w * px + u * 2, y + h * py - u * 2, u * 6, u * 2, RGB(255, 210, 235));
+        }
+    }
+}
+static void wearOutfit(int i) { // copies outfit i into the skin
+    for (int p = 0; p < 3; p++)
+        for (int k = 0; k < 64; k++) {
+            char c = outfits[i][p][k];
+            skin[p][k] = c >= 'a' ? c - 'a' + 10 : c - '0';
+        }
+}
+static void coin(float x, float y) {
+    rect(x, y, 10, 10, RGB(190, 130, 20));
+    rect(x + 2, y + 2, 6, 6, RGB(255, 214, 60));
+}
+// Free critters: tap one to let it into your worlds or send it home
+static void runCritters(C3D_RenderTarget *top, C3D_RenderTarget *bottom) {
+    using namespace bw;
+    const u32 white = RGB(255, 255, 255), back = RGB(44, 44, 48), card = RGB(78, 78, 84), green = RGB(60, 150, 40);
+    const char *msg = "Tap a critter to turn it on or off";
+    loadCritters();
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 down = hidKeysDown();
+        touchPosition t = {};
+        if (down & KEY_TOUCH) hidTouchRead(&t);
+        bool touched = down & KEY_TOUCH;
+        if ((down & (KEY_B | KEY_START)) || (touched && hit(t, 0, 0, 40, 30))) break;
+        for (int i = 0; touched && i < CRITTERS; i++)
+            if (hit(t, 8 + (i % 2) * 156, 40 + (i / 2) * 62, 148, 54)) {
+                critterOn ^= 1 << i;
+                msg = !saveCritters() ? "Could not save" : (critterOn & (1 << i)) ? "It will be in your worlds!" : "Sent home";
+            }
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        C2D_TargetClear(top, back);
+        C2D_SceneBegin(top);
+        text("CRITTERS", 200, 12, 0.8f, white, true);
+        for (int i = 0; i < CRITTERS; i++) { // front view, drawn from the same boxes
+            float cx = 35 + i * 66;
+            for (const Part &p : critterParts[i])
+                if (p.b[3] > p.b[0]) {
+                    const u8 *c = critterPal[p.c];
+                    rect(cx + p.b[0] * 85, 160 - p.b[4] * 85, (p.b[3] - p.b[0]) * 85, (p.b[4] - p.b[1]) * 85, RGB(c[0], c[1], c[2]));
+                }
+            text(critterNames[i], cx, 175, 0.45f, white, true);
+        }
+        text(msg, 200, 215, 0.5f, white, true);
+        C2D_TargetClear(bottom, back);
+        C2D_SceneBegin(bottom);
+        text("<", 12, 6, 0.7f, white);
+        text("Free critters", 160, 8, 0.6f, white, true);
+        for (int i = 0; i < CRITTERS; i++) {
+            bool on = critterOn & (1 << i);
+            button(8 + (i % 2) * 156, 40 + (i / 2) * 62, 148, 54, on ? green : card, RGB(20, 20, 22), critterNames[i]);
+            text(on ? "On" : "Free", 134 + (i % 2) * 156, 41 + (i / 2) * 62 + 36, 0.4f, white, true);
+        }
+        C3D_FrameEnd(0);
+    }
+}
+static void runMarket(C3D_RenderTarget *top, C3D_RenderTarget *bottom) {
+    const char *names[5] = {"Golden Hour", "Dreamy Blossom", "Mint Morning", "Moonlight", "Daydream"};
+    const char *about[5] = {"Warm orange\nsunset light", "Soft pink and\npurple skies", "Fresh, cool\ngreen mornings", "Calm blue\nnight glow", "Pastel purple\nand pink sky"};
+    const int price[5] = {150, 250, 200, 300, 0};
+    const char *wear[4] = {"Gardener", "Cherry Red", "Night Blue", "Farmer"};
+    const char *msg = "Tap a card to see it";
+    const u32 white = RGB(255, 255, 255), ink = RGB(30, 30, 32), bar = RGB(198, 198, 202), back = RGB(44, 44, 48),
+              card = RGB(78, 78, 84), edge = RGB(20, 20, 22), green = RGB(60, 150, 40), gold = RGB(255, 214, 60);
+    int tab = 0, sel = 0; // tab 0 = shaders, 1 = outfits
+    char s[48];
+    int wallet = playCoins(0); // -1 if they cannot be read
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 down = hidKeysDown();
+        touchPosition t = {};
+        if (down & KEY_TOUCH) hidTouchRead(&t);
+        bool touched = down & KEY_TOUCH;
+        if ((down & (KEY_B | KEY_START)) || (touched && hit(t, 0, 0, 34, 28))) break;
+        if (touched && hit(t, 0, 114, 38, 40)) { runCritters(top, bottom); continue; }
+        int newTab = tab;
+        if (down & (KEY_L | KEY_R)) newTab = 1 - tab;
+        if (touched && hit(t, 0, 30, 38, 40)) newTab = 0;
+        if (touched && hit(t, 0, 72, 38, 40)) newTab = 1;
+        if (newTab != tab) { tab = newTab; sel = 0; msg = "Tap a card to see it"; }
+        int cards = tab ? 4 : 5, rowStep = tab ? 96 : 64; // shaders need a third row
+        for (int i = 0; touched && i < cards; i++) {
+            if (!hit(t, 42 + (i % 2) * 138, 48 + (i / 2) * rowStep, 134, rowStep - 4)) continue;
+            if (sel != i) { // first tap only shows it
+                sel = i;
+                msg = tab ? "Tap again to wear it" : (owned & (1 << i)) ? "Tap again to use it" : "Tap again to buy it";
+                continue;
+            }
+            if (tab) { // wearing replaces the skin you painted
+                wearOutfit(i);
+                msg = "Could not save";
+                if (FILE *f = fopen(SKIN_FILE, "wb")) {
+                    if (fwrite(skin, sizeof(skin), 1, f) == 1) msg = "Now wearing it!";
+                    fclose(f);
+                }
+                continue;
+            }
+            if (!(owned & (1 << i))) {
+                int left = playCoins(price[i]);
+                if (left < 0) {
+                    wallet = playCoins(0);
+                    msg = wallet < 0 ? "Could not read Play Coins" : wallet < price[i] ? "Not enough Play Coins. Go walk!" : "Could not pay";
+                    continue;
+                }
+                wallet = left;
+                owned |= 1 << i;
+                playSfx(SFX_COIN);
+                shaderPick = i + 1;
+                msg = "Bought! Open a world";
+            } else {
+                shaderPick = shaderPick == i + 1 ? 0 : i + 1;
+                msg = shaderPick ? "Shader on" : "Shader off";
+            }
+            saveShop();
+        }
+
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        // top screen: the featured banner
+        C2D_TargetClear(top, back);
+        C2D_SceneBegin(top);
+        u8 mine[3][64];
+        memcpy(mine, skin, sizeof(skin));
+        rect(6, 6, 266, 200, edge);
+        if (tab == 0) packArt(8, 8, 262, 196, shaderPacks[sel]);
+        else {
+            packArt(8, 8, 262, 196, shaderPacks[2]);
+            wearOutfit(sel);
+            drawSkin(139, 50, 1.6f);
+            memcpy(skin, mine, sizeof(skin));
+        }
+        rect(8, 8, 262, 34, C2D_Color32(0, 0, 0, 130));
+        const char *title = tab ? wear[sel] : names[sel];
+        text(title, 141, 14, 0.8f, edge, true);
+        text(title, 139, 12, 0.8f, gold, true);
+        rect(278, 6, 116, 200, card);
+        text(tab ? "Outfit" : "Shader", 286, 12, 0.6f, gold);
+        text(tab ? "A new look\nfor your\ncharacter" : about[sel], 286, 40, 0.45f, white);
+        text(!tab && sel == 4 ? "Inspired by\nNewb Shader" : "By BlockWorld3D", 286, 100, 0.4f, bar);
+        if (tab) text("Free", 286, 150, 0.6f, white);
+        else if (owned & (1 << sel)) text(shaderPick == sel + 1 ? "In use" : price[sel] ? "Owned" : "Free", 286, 150, 0.6f, white);
+        else {
+            coin(286, 154);
+            snprintf(s, sizeof(s), "%d", price[sel]);
+            text(s, 302, 150, 0.6f, white);
+        }
+        rect(6, 212, 388, 22, card);
+        text(msg, 200, 215, 0.5f, white, true);
+
+        // bottom screen: header, side menu and cards
+        C2D_TargetClear(bottom, back);
+        C2D_SceneBegin(bottom);
+        rect(0, 0, 320, 27, bar);
+        rect(0, 27, 320, 2, edge);
+        text("<", 12, 5, 0.6f, ink);
+        text("Marketplace", 36, 6, 0.55f, ink);
+        rect(232, 4, 84, 20, edge);
+        coin(238, 9);
+        if (wallet < 0) strcpy(s, "--");
+        else snprintf(s, sizeof(s), "%d", wallet);
+        text(s, 254, 6, 0.5f, white);
+        rect(0, 29, 38, 211, edge);
+        for (int i = 0; i < 2; i++) rect(3, 32 + i * 42, 32, 38, tab == i ? green : card);
+        rect(9, 40, 20, 22, RGB(120, 190, 255));   // shader icon: sun over grass
+        rect(19, 43, 7, 7, gold);
+        rect(9, 53, 20, 9, RGB(90, 170, 60));
+        rect(14, 80, 10, 10, RGB(230, 175, 135));  // outfit icon: a little person
+        rect(12, 90, 14, 12, RGB(235, 120, 160));
+        rect(13, 102, 12, 7, RGB(65, 60, 160));
+        rect(3, 116, 32, 38, card);                // critter icon
+        rect(9, 127, 20, 18, RGB(80, 170, 235));
+        rect(13, 132, 4, 4, edge);
+        rect(21, 132, 4, 4, edge);
+        text(tab ? "Outfits: dress up" : "Shaders: use in your worlds", 43, 31, 0.45f, white);
+        for (int i = 0; i < cards; i++) {
+            float x = 42 + (i % 2) * 138, y = 48 + (i / 2) * rowStep;
+            float nameY = tab ? 56 : 29, priceY = tab ? 73 : 44;
+            rect(x, y, 134, rowStep - 2 - (tab ? 2 : 0), sel == i ? white : edge);
+            rect(x + 2, y + 2, 130, rowStep - 6 - (tab ? 2 : 0), card);
+            if (tab == 0) packArt(x + 2, y + 2, 130, 28, shaderPacks[i]);
+            else {
+                rect(x + 2, y + 2, 130, 52, RGB(150, 200, 235));
+                rect(x + 2, y + 44, 130, 10, RGB(112, 176, 78));
+                wearOutfit(i);
+                drawSkin(x + 67, y + 5, 0.54f);
+                memcpy(skin, mine, sizeof(skin));
+            }
+            text(tab ? wear[i] : names[i], x + 6, y + nameY, 0.47f, white);
+            if (tab) text("Free", x + 6, y + priceY, 0.45f, bar);
+            else if (owned & (1 << i)) text(shaderPick == i + 1 ? "In use" : price[i] ? "Owned" : "Free", x + 6, y + priceY, 0.45f, gold);
+            else {
+                coin(x + 7, y + priceY + 4);
+                snprintf(s, sizeof(s), "%d", price[i]);
+                text(s, x + 21, y + priceY, 0.45f, white);
+            }
+        }
+        C3D_FrameEnd(0);
+    }
+}
+
+// color of one pixel in the world photo (256x96 camera, looking across the new world)
+static void photoPixel(int x, int y, u8 *out) {
+    using namespace bw;
+    float o[3] = {24.5f, 28.5f, 0.5f}, d[3] = {(x - 100) / 130.0f, (-20 - y) / 130.0f, 1};
+    Hit h = trace(o, d, 70);
+    float col[3] = {150 + y * 0.9f, 185 + y * 0.4f, 235}; // sky
+    if (h.block) {
+        const u8 c[8][3] = {{0,0,0}, {108,170,66}, {134,95,62}, {132,132,138}, {105,76,45}, {236,150,188}, {170,132,80}, {222,206,150}};
+        const u8 *base = c[h.block < 8 ? h.block : 1];
+        float light = h.side == 1 ? 1.0f : h.side == 0 ? 0.75f : 0.62f;
+        light *= 0.9f + rnd((int)(h.dist * d[0] * 4 + 999), (int)(h.dist * 4), y / 2) * 0.2f;
+        for (int i = 0; i < 3; i++) col[i] = base[i] * light;
+    }
+    float t = d[1] < 0 ? (7 - o[1]) / d[1] : 1e9f; // lake surface is at height 7
+    if (t < (h.block ? h.dist : 70)) {
+        int wx = (int)(o[0] + d[0] * t), wz = (int)(o[2] + t);
+        if (wx >= 0 && wx < W && wz >= 0 && wz < D && map[wx][6][wz] == WATER) { col[0] = 62; col[1] = 122; col[2] = 214; }
+    }
+    for (int i = 0; i < 3; i++) out[i] = col[i] > 255 ? 255 : (u8)col[i];
+}
+static C3D_Tex photo;
+static void takePhoto(unsigned seed) {
+    bw::generate(seed);
+    u16 *tex = (u16 *)photo.data;
+    for (int y = 0; y < 128; y++)
+        for (int x = 0; x < 256; x++) {
+            u8 c[3] = {0, 0, 0};
+            if (x < 200 && y < 96) photoPixel(x, y, c);
+            int m = (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 | (x & 4) << 2 | (y & 4) << 3;
+            tex[((y >> 3) * 32 + (x >> 3)) * 64 + m] = (c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3;
+        }
+    C3D_TexFlush(&photo);
+}
+
+int main() {
+    gfxInitDefault();
+    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+    C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+    C2D_Prepare();
+    C3D_RenderTarget *top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
+    C3D_RenderTarget *bottom = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+    buf = C2D_TextBufNew(512);
+    mkdir("sdmc:/3ds", 0777);
+    mkdir(DIR, 0777);
+    mkdir(DIR "/mods", 0777);
+    mkdir(DIR "/import", 0777);
+    load();
+    loadSkin();
+    mkdir(DIR "/shaders", 0777);
+    loadShaders();
+    buildPanorama();
+    C3D_TexInit(&photo, 256, 128, GPU_RGB565);
+    C3D_TexSetFilter(&photo, GPU_NEAREST, GPU_NEAREST);
+    startMusic();
+    loadSettings();
+
+    const u32 pink = RGB(255, 214, 220),
+              dark = RGB(120, 85, 80), white = RGB(255, 255, 255), panel = RGB(50, 50, 55),
+              row = RGB(75, 75, 80), green = RGB(40, 140, 30), grey = RGB(190, 190, 195);
+    const char *menu[6] = {"Play", "Market", "Mods", "Help", "?", "Dressing Room"};
+    const int mx[6] = {40, 40, 40, 8, 96, 178}, my[6] = {14, 76, 138, 196, 196, 196},
+              mw[6] = {240, 240, 240, 80, 34, 134}, mh[6] = {54, 54, 48, 36, 36, 36};
+    bool inWorlds = false;
+    int sel = 0, cur = 0, tab = 0, frame = 0;
+    const char *message = "";
+    bool creating = false;
+    char newName[25] = "My World";
+    unsigned newSeed = 0;
+    int newMode = 2, newDiff = 2, newTab = 0, newShader = 0;
+    bool newMods = true;
+    const char *diffs[4] = {"Peaceful", "Easy", "Normal", "Hard"};
+
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 down = hidKeysDown();
+        touchPosition t = {};
+        if (down & KEY_TOUCH) hidTouchRead(&t);
+        bool touched = down & KEY_TOUCH;
+
+        if (!inWorlds) {
+            int pick = -1;
+            if (down & (KEY_DOWN | KEY_RIGHT)) sel = (sel + 1) % 6;
+            if (down & (KEY_UP | KEY_LEFT)) sel = (sel + 5) % 6;
+            if (down & KEY_A) pick = sel;
+            for (int i = 0; touched && i < 6; i++)
+                if (hit(t, mx[i], my[i], mw[i], mh[i])) sel = pick = i;
+            if (down & KEY_START) break;
+            if (pick == 0) { inWorlds = true; tab = 0; message = ""; }
+            if (pick == 1) { runMarket(top, bottom); message = ""; }
+            if (pick == 2) { runModMaker(top, bottom); message = ""; }
+            if (pick == 3) message = "Open Play, then tap a world";
+            if (pick == 4) message = "Press START to quit";
+            if (pick == 5) { runSkinEditor(top, bottom); message = ""; }
+        } else if (creating) {
+            if ((down & KEY_B) || (touched && hit(t, 4, 4, 32, 28))) creating = false;
+            if ((down & (KEY_L | KEY_R))) newTab = 1 - newTab;
+            if (touched && hit(t, 44, 4, 132, 28)) newTab = 0;
+            if (touched && hit(t, 180, 4, 132, 28)) newTab = 1;
+            if (newTab == 1) {
+                if (touched && hit(t, 8, 58, 150, 30)) newMods = true;
+                if (touched && hit(t, 162, 58, 150, 30)) newMods = false;
+                for (int i = 0; touched && i < 6; i++)
+                    if (hit(t, 8 + (i % 3) * 102, 122 + (i / 3) * 33, 100, 31) && (!i || (owned & (1 << (i - 1))))) newShader = i;
+                down &= ~(KEY_X | KEY_Y | KEY_LEFT | KEY_RIGHT); // General tab controls
+                if (!hit(t, 8, 200, 304, 36) && !hit(t, 4, 4, 32, 28)) touched = false;
+            }
+            if ((down & KEY_Y) || (touched && hit(t, 8, 50, 304, 30)))
+                ask(newName, "World name", "Cancel", nullptr, "OK");
+            if (down & KEY_X) newMode = 3 - newMode;
+            if (touched && hit(t, 8, 98, 150, 30)) newMode = 2;
+            if (touched && hit(t, 162, 98, 150, 30)) newMode = 1;
+            if ((down & KEY_LEFT) && newDiff > 0) newDiff--;
+            if ((down & KEY_RIGHT) && newDiff < 3) newDiff++;
+            for (int i = 0; touched && i < 4; i++)
+                if (hit(t, 8 + i * 77, 146, 73, 30)) newDiff = i;
+            if (creating && ((down & KEY_A) || (touched && hit(t, 8, 200, 304, 36)))) {
+                if (createWorld(newName, newMode, newDiff, newMods, newShader, newSeed)) { cur = 0; message = "World created!"; }
+                creating = false;
+            }
+        } else {
+            int first = cur < 3 ? 0 : cur - 2;
+            if ((down & KEY_B) || (touched && hit(t, 284, 4, 32, 28))) { inWorlds = false; message = ""; }
+            for (int i = 0; touched && i < 1; i++)
+                if (hit(t, 4 + i * 92, 4, 90, 28)) tab = i;
+            if (inWorlds && tab == 0) {
+                if ((down & KEY_DOWN) && cur + 1 < count) cur++;
+                if ((down & KEY_UP) && cur > 0) cur--;
+                int open = -1, edit = -1;
+                bool create = (down & KEY_X) || (touched && hit(t, 8, 38, 304, 40));
+                if (count && (down & KEY_A)) open = cur;
+                if (count && (down & KEY_Y)) edit = cur;
+                for (int i = 0; touched && i < 3 && first + i < count; i++) {
+                    if (hit(t, 8, 84 + i * 46, 262, 44)) open = cur = first + i;
+                    if (hit(t, 272, 84 + i * 46, 40, 44)) edit = cur = first + i;
+                }
+                if (create) {
+                    if (count >= MAXW) message = "World list is full";
+                    else { creating = true; strcpy(newName, "My World"); newMode = 2; newDiff = 2; newTab = 0; newMods = true; newShader = shaderPick; message = "";
+                          newSeed = (unsigned)osGetTime(); takePhoto(newSeed); }
+                }
+                else if (edit >= 0) { editWorld(edit); if (cur >= count && cur > 0) cur--; }
+                else if (open >= 0) {
+                    pauseMusic(true);
+                    const World &w = worlds[open];
+                    int marketPick = shaderPick;
+                    worldMods = !w.noMods;
+                    if (w.shader == 1) shaderPick = 0;
+                    else if (w.shader > 1 && (owned & (1 << (w.shader - 2)))) shaderPick = w.shader - 1;
+                    runWorld(w.seed, w.mode, w.diff, top, bottom);
+                    shaderPick = marketPick;
+                    saveShop();
+                    pauseMusic(false);
+                }
+            }
+        }
+
+        frame++;
+        float bob = (frame / 30) % 2 ? 3 : 0;
+        char s[64];
+
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        C2D_TargetClear(top, pink);
+        C2D_SceneBegin(top);
+        if (creating) { // photo of the world you are about to make
+            static const Tex3DS_SubTexture sub = {200, 96, 0, 1, 200 / 256.0f, 1 - 96 / 128.0f};
+            C2D_Image img = {&photo, &sub};
+            rect(0, 0, 400, 240, RGB(50, 50, 55));
+            text(newName, 200, 8, 0.7f, white, true);
+            rect(6, 36, 388, 196, RGB(190, 190, 195));
+            C2D_DrawImageAt(img, 8, 38, 0, nullptr, 1.92f, 2);
+        } else {
+            scene(frame);
+            title("BLOCKWORLD", 23, 23, 6, RGB(92, 52, 44));
+            title("BLOCKWORLD", 20, 20, 6, RGB(255, 236, 196));
+            text("Home is where you build it", 200, 66 + bob / 3, 0.5f, RGB(255, 255, 255), true);
+            if (*message) text(message, 160, 214, 0.55f, white, true);
+            text("v0.3", 370, 220, 0.5f, white, true);
+
+        }
+        C2D_TargetClear(bottom, inWorlds ? panel : RGB(64, 82, 62));
+        C2D_SceneBegin(bottom);
+        if (!inWorlds) {
+            for (int i = 0; i < 6; i++)
+                woodButton(mx[i], my[i], mw[i], mh[i], i == sel, menu[i]);
+        } else if (creating) {
+            button(4, 4, 32, 28, row, dark, "<");
+            button(44, 4, 132, 28, newTab == 0 ? green : row, dark, "General");
+            button(180, 4, 132, 28, newTab == 1 ? green : row, dark, "Add-ons");
+            if (newTab == 0) {
+            text("World name", 8, 35, 0.45f, white);
+            rect(8, 50, 304, 30, grey);
+            rect(10, 52, 300, 26, RGB(30, 30, 34));
+            text(newName, 18, 57, 0.55f, white);
+            text("Game mode", 8, 83, 0.45f, white);
+            button(8, 98, 150, 30, newMode == 2 ? green : grey, dark, "Survival", newMode == 2 ? white : dark);
+            button(162, 98, 150, 30, newMode == 1 ? green : grey, dark, "Creative", newMode == 1 ? white : dark);
+            text("Difficulty", 8, 131, 0.45f, white);
+            for (int i = 0; i < 4; i++)
+                button(8 + i * 77, 146, 73, 30, i == newDiff ? green : grey, dark, diffs[i], i == newDiff ? white : dark);
+            text(newMode == 2 ? "Collect, craft and survive." : "Build freely with any block.", 160, 180, 0.45f, grey, true);
+            } else {
+                text("Mods (your painted blocks)", 8, 40, 0.45f, white);
+                button(8, 58, 150, 30, newMods ? green : grey, dark, "On", newMods ? white : dark);
+                button(162, 58, 150, 30, !newMods ? green : grey, dark, "Off", !newMods ? white : dark);
+                text("Shader", 8, 104, 0.45f, white);
+                const char *packs[6] = {"Off", "Golden", "Dreamy", "Mint", "Moon", "Daydream"};
+                for (int i = 0; i < 6; i++) {
+                    bool have = !i || (owned & (1 << (i - 1)));
+                    button(8 + (i % 3) * 102, 122 + (i / 3) * 33, 100, 31, i == newShader ? green : have ? grey : row, dark,
+                           have ? packs[i] : "Locked", i == newShader || !have ? white : dark);
+                }
+                text("Buy more shaders in the Market", 160, 186, 0.4f, grey, true);
+            }
+            button(8, 200, 304, 36, green, white, "CREATE");
+        } else {
+            snprintf(s, sizeof(s), "Worlds %d", count);
+            const char *tabs[3] = {s, "Friends", "Servers"};
+            for (int i = 0; i < 1; i++) button(4 + i * 92, 4, 90, 28, i == tab ? grey : row, dark, tabs[i]);
+            button(284, 4, 32, 28, row, dark, "X");
+            if (tab == 0) {
+                button(8, 38, 304, 40, green, white, "Create New");
+                int first = cur < 3 ? 0 : cur - 2;
+                if (!count) text("No worlds yet. Tap Create New!", 160, 130, 0.55f, grey, true);
+                for (int i = 0; i < 3 && first + i < count; i++) {
+                    const World &w = worlds[first + i];
+                    float y = 84 + i * 46;
+                    rect(8, y, 262, 44, first + i == cur ? white : dark);
+                    rect(10, y + 2, 258, 40, row);
+                    rect(14, y + 6, 40, 12, RGB(120, 190, 255));   // little world picture
+                    rect(14, y + 18, 40, 8, RGB(90, 170, 60));
+                    rect(14, y + 26, 40, 12, RGB(130, 90, 60));
+                    text(w.name, 62, y + 4, 0.52f, white);
+                    text(w.mode == 2 ? "Survival" : "Creative", 62, y + 22, 0.45f, grey);
+                    text(w.date, 210, y + 22, 0.45f, grey);
+                    button(272, y, 40, 44, row, grey, "Edit");
+                }
+            } else {
+                text(tab == 1 ? "Friends: not made yet" : "Servers: not made yet", 160, 120, 0.6f, grey, true);
+            }
+        }
+        C3D_FrameEnd(0);
+    }
+
+    stopMusic();
+    C3D_TexDelete(&pano);
+    C3D_TexDelete(&photo);
+    C2D_TextBufDelete(buf);
+    C2D_Fini();
+    C3D_Fini();
+    gfxExit();
+    return 0;
+}
