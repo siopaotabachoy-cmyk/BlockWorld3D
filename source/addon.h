@@ -1,0 +1,224 @@
+#pragma once
+// Turns the block textures in a .mcpack / .mcaddon / .zip into the game's mods/block#.bin files
+#include <png.h>
+#include <zlib.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cctype>
+#include "mobpack.h"
+
+struct AddonTile { int tile; const char *name; }; // earlier names for a tile win
+static const AddonTile addonTiles[] = {
+    {0, "grass_top"}, {0, "grass_block_top"},
+    {1, "grass_side_carried"}, {1, "grass_side"}, {1, "grass_block_side"},
+    {2, "dirt"}, {3, "stone"}, {4, "log_oak"}, {4, "oak_log"},
+    {5, "leaves_oak_carried"}, {5, "leaves_oak"}, {5, "oak_leaves"},
+    {6, "log_oak_top"}, {6, "oak_log_top"}, {7, "planks_oak"}, {7, "oak_planks"}, {8, "sand"},
+};
+const int ADDON_NAMES = sizeof(addonTiles) / sizeof(addonTiles[0]);
+struct AddonResult { unsigned char pix[9][768]; int rank[9]; };
+
+static unsigned le16(const unsigned char *p) { return p[0] | p[1] << 8; }
+static unsigned le32(const unsigned char *p) { return le16(p) | (unsigned)le16(p + 2) << 16; }
+
+// 24 or 32 bit TGA, plain or run-length. returns RGBA or nullptr
+static unsigned char *readTga(const unsigned char *b, size_t len, int &w, int &h) {
+    if (len < 18) return nullptr;
+    int type = b[2], bytes = b[16] / 8;
+    w = le16(b + 12); h = le16(b + 14);
+    if ((type != 2 && type != 10) || (bytes != 3 && bytes != 4) || w < 1 || h < 1 || w > 512 || h > 4096) return nullptr;
+    unsigned char *out = (unsigned char *)malloc((size_t)w * h * 4);
+    if (!out) return nullptr;
+    size_t p = 18 + b[0];
+    int i = 0, run = 0;
+    bool repeat = false;
+    while (i < w * h) {
+        if (type == 10 && !run) {
+            if (p >= len) break;
+            repeat = b[p] & 128;
+            run = (b[p++] & 127) + 1;
+        }
+        if (p + bytes > len) break;
+        int x = i % w, y = (b[17] & 32) ? i / w : h - 1 - i / w;
+        unsigned char *o = out + ((size_t)y * w + x) * 4;
+        o[0] = b[p + 2]; o[1] = b[p + 1]; o[2] = b[p]; o[3] = bytes == 4 ? b[p + 3] : 255;
+        i++;
+        if (type == 2) p += bytes;
+        else if (!--run || !repeat) p += bytes;
+    }
+    if (i < w * h) { free(out); return nullptr; }
+    return out;
+}
+static unsigned char *readPng(const unsigned char *b, size_t len, int &w, int &h) {
+    png_image img;
+    memset(&img, 0, sizeof(img));
+    img.version = PNG_IMAGE_VERSION;
+    if (!png_image_begin_read_from_memory(&img, b, len)) return nullptr;
+    img.format = PNG_FORMAT_RGBA;
+    w = img.width; h = img.height;
+    unsigned char *out = w <= 512 && h <= 4096 ? (unsigned char *)malloc(PNG_IMAGE_SIZE(img)) : nullptr;
+    if (!out || !png_image_finish_read(&img, nullptr, out, 0, nullptr)) { free(out); png_image_free(&img); return nullptr; }
+    return out;
+}
+// shrinks to 16x16 RGB (the top square of animated textures)
+static void addTexture(AddonResult &r, int rank, const unsigned char *data, size_t len, bool tga) {
+    int tile = addonTiles[rank].tile, w, h;
+    if (r.rank[tile] <= rank) return;
+    unsigned char *img = tga ? readTga(data, len, w, h) : readPng(data, len, w, h);
+    if (!img) return;
+    int side = w < h ? w : h;
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 16; x++) {
+            const unsigned char *q = img + ((size_t)(y * side / 16) * w + x * side / 16) * 4;
+            int c[3] = {q[0], q[1], q[2]}, a = q[3];
+            bool grey = abs(c[0] - c[1]) < 8 && abs(c[1] - c[2]) < 8;
+            bool mask = tga && tile == 1; // there the see-through value marks what to colour
+            if ((tile == 0 || tile == 1 || tile == 5) && grey && (!mask || a > 0)) { // grey textures get coloured
+                const int green[3] = {105, 180, 60};
+                for (int k = 0; k < 3; k++) c[k] = c[k] * green[k] / 255;
+            }
+            if (!mask && a < 128) { c[0] = tile == 5 ? 40 : 0; c[1] = tile == 5 ? 80 : 0; c[2] = tile == 5 ? 30 : 0; }
+            for (int k = 0; k < 3; k++) r.pix[tile][(y * 16 + x) * 3 + k] = c[k];
+        }
+    r.rank[tile] = rank;
+    free(img);
+}
+// walks a zip held in memory. add-ons can hold more packs inside
+static std::vector<PackFile> mobFiles; // files that may describe a mob
+static size_t mobBytes = 0;
+static int addonMobs = 0;          // mobs saved by the last convertAddon
+static bool scanZip(AddonResult &r, const unsigned char *z, size_t len, int depth) {
+    if (len < 22) return false;
+    size_t e = len - 22;
+    while (le32(z + e) != 0x06054b50) {
+        if (!e || len - e > 66000) return false;
+        e--;
+    }
+    size_t p = le32(z + e + 16);
+    for (int n = le16(z + e + 10); n > 0; n--) {
+        if (p > len || len - p < 46 || le32(z + p) != 0x02014b50) break;
+        unsigned method = le16(z + p + 10);
+        size_t size = le32(z + p + 20), full = le32(z + p + 24), nameLen = le16(z + p + 28), at = le32(z + p + 42);
+        if (len - p - 46 < nameLen) break;
+        char name[256] = "";
+        if (nameLen < sizeof(name))
+            for (size_t i = 0; i < nameLen; i++) name[i] = tolower(z[p + 46 + i]);
+        p += 46 + nameLen + le16(z + p + 30) + le16(z + p + 32);
+
+        const char *ext = strrchr(name, '.'), *slash = strrchr(name, '/');
+        if (!ext) continue;
+        bool nested = depth < 2 && (!strcmp(ext, ".mcpack") || !strcmp(ext, ".zip"));
+        bool tga = !strcmp(ext, ".tga");
+        int rank = -1;
+        if (slash && (tga || !strcmp(ext, ".png")) && (strstr(name, "textures/blocks/") || strstr(name, "textures/block/")))
+            for (int i = 0; i < ADDON_NAMES && rank < 0; i++)
+                if (strlen(addonTiles[i].name) == (size_t)(ext - slash - 1) && !strncmp(slash + 1, addonTiles[i].name, ext - slash - 1))
+                    rank = i;
+        bool mobFile = rank < 0 && !nested &&
+            ((!strcmp(ext, ".json") && (strstr(name, "entity") || strstr(name, "model") || strstr(name, "geo"))) ||
+             ((tga || !strcmp(ext, ".png")) && strstr(name, "textures/") && !strstr(name, "textures/blocks/") &&
+              !strstr(name, "textures/items/") && !strstr(name, "textures/ui/")));
+        if (!nested && rank < 0 && !mobFile) continue;
+
+        if (at > len || len - at < 30) continue;
+        size_t start = at + 30 + le16(z + at + 26) + le16(z + at + 28);
+        if (start > len || size > len - start || full > 16 * 1024 * 1024) continue;
+        if (mobFile && (mobFiles.size() >= 600 || mobBytes + full > 12 * 1024 * 1024)) continue;
+        unsigned char *data = (unsigned char *)malloc(full ? full : 1);
+        if (!data) continue;
+        bool ok = false;
+        if (method == 0 && size == full) { memcpy(data, z + start, full); ok = true; }
+        else if (method == 8) {
+            z_stream s;
+            memset(&s, 0, sizeof(s));
+            if (inflateInit2(&s, -15) == Z_OK) {
+                s.next_in = (Bytef *)(z + start); s.avail_in = size;
+                s.next_out = data; s.avail_out = full;
+                ok = inflate(&s, Z_FINISH) == Z_STREAM_END && s.total_out == full;
+                inflateEnd(&s);
+            }
+        }
+        if (ok && nested) scanZip(r, data, full, depth + 1);
+        else if (ok && mobFile) { mobFiles.push_back({name, std::vector<unsigned char>(data, data + full)}); mobBytes += full; }
+        else if (ok) addTexture(r, rank, data, full, tga);
+        free(data);
+    }
+    return true;
+}
+static bool saveMob(const char *path, const std::vector<PetVtx> &shape, const PackFile &skin) {
+    int w, h;
+    bool tga = skin.name.find(".tga") != std::string::npos;
+    unsigned char *img = tga ? readTga(skin.data.data(), skin.data.size(), w, h) : readPng(skin.data.data(), skin.data.size(), w, h);
+    if (!img) return false;
+    static unsigned char small[PET_TEX * PET_TEX * 4];
+    for (int y = 0; y < PET_TEX; y++)
+        for (int x = 0; x < PET_TEX; x++) {
+            memcpy(small + (y * PET_TEX + x) * 4, img + ((size_t)(y * h / PET_TEX) * w + x * w / PET_TEX) * 4, 4);
+            unsigned char *a = small + (y * PET_TEX + x) * 4 + 3;
+            if (tga && *a) *a = 255; // mob skins in TGA use this value for colouring
+        }
+    free(img);
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    unsigned n = shape.size();
+    bool ok = fwrite("BWM2", 4, 1, f) == 1 && fwrite(&n, 4, 1, f) == 1 &&
+              fwrite(shape.data(), sizeof(PetVtx), n, f) == n && fwrite(small, sizeof(small), 1, f) == 1;
+    fclose(f);
+    return ok;
+}
+static int convertMobs(const char *dir) {
+    int saved = 0;
+    for (auto &f : mobFiles) {
+        J j;
+        if (saved >= PET_TYPES || f.name.find(".json") == std::string::npos || !parseFile(f, j)) continue;
+        const J *e = j.get("minecraft:client_entity");
+        const J *d = e ? e->get("description") : nullptr;
+        const J *tex = d ? d->get("textures") : nullptr, *geo = d ? d->get("geometry") : nullptr;
+        if (!tex || !geo || tex->kids.empty() || geo->kids.empty()) continue;
+        const J *t = tex->get("default") ? tex->get("default") : &tex->kids[0];
+        const J *g = geo->get("default") ? geo->get("default") : &geo->kids[0];
+        const PackFile *skin = findFile(mobFiles, lower(t->s) + ".png");
+        if (!skin) skin = findFile(mobFiles, lower(t->s) + ".tga");
+        std::vector<PetVtx> shape;
+        if (!skin || !findShape(mobFiles, g->s, shape)) continue;
+        if (!saved) // a new download replaces the earlier mobs
+            for (int i = 0; i < PET_TYPES; i++) {
+                char old[128];
+                snprintf(old, sizeof(old), "%s/mob%d.bin", dir, i);
+                remove(old);
+            }
+        char path[128];
+        snprintf(path, sizeof(path), "%s/mob%d.bin", dir, saved);
+        if (saveMob(path, shape, *skin)) saved++;
+    }
+    return saved;
+}
+// returns how many textures were saved into dir, or -1 if this is not a zip
+static int convertAddon(const unsigned char *z, size_t len, const char *dir) {
+    static AddonResult r;
+    for (int i = 0; i < 9; i++) r.rank[i] = ADDON_NAMES;
+    mobFiles.clear();
+    mobBytes = 0;
+    addonMobs = 0;
+    if (!scanZip(r, z, len, 0)) return -1;
+    addonMobs = convertMobs(dir);
+    std::vector<PackFile>().swap(mobFiles);
+    int saved = 0;
+    for (int i = 0; i < 9; i++) {
+        if (r.rank[i] == ADDON_NAMES) continue;
+        char path[128];
+        snprintf(path, sizeof(path), "%s/block%d.bin", dir, i);
+        if (FILE *f = fopen(path, "wb")) {
+            if (fwrite(r.pix[i], 768, 1, f) == 1) saved++;
+            fclose(f);
+        }
+    }
+    if (saved || addonMobs) // importing a pack again: drop what the new version no longer has
+        for (int i = 0; i < 9; i++) {
+            char path[128];
+            if (r.rank[i] == ADDON_NAMES) { snprintf(path, sizeof(path), "%s/block%d.bin", dir, i); remove(path); }
+            if (!addonMobs && i < PET_TYPES) { snprintf(path, sizeof(path), "%s/mob%d.bin", dir, i); remove(path); }
+        }
+    return saved;
+}
