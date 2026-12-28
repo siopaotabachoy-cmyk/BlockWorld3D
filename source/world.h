@@ -1,0 +1,2836 @@
+#pragma once
+#include "sfx.h"
+#include "packs.h"
+#include "diamonds.h"
+#include <3ds.h>
+#include <citro2d.h>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cctype>
+#include <cstring>
+
+extern "C" const u8 vshader_shbin[];
+extern "C" const u32 vshader_shbin_size;
+
+// Shader packs. Numbers: light R G B (100 = normal), sky R G B, horizon R G B, haze
+struct Shader { int v[10]; };
+const int SHADERS = 2;
+// bit in "owned" for each shader (bits 0 to 4 were old shaders, bit 5 is the skin pack)
+static int shaderBit(int i) { return 1 << (6 + i); }
+static Shader shaderPacks[SHADERS] = {
+    {{116, 108,  94,   80, 165, 200,  255, 205, 125,  14}},  // Aether Glow
+    {{110, 110, 112,   55, 130, 235,  195, 225, 250,   6}},  // Clear Day: bright, deep blue sky, thin haze
+};
+static int shaderPick = 0; // 0 = off
+static int coins = 50, owned = 0; // owned: one bit per shader
+
+// The packs are built in. An optional file on the SD card replaces a built-in one: shaders/aether.txt
+static void loadShaders() {
+    for (int i = 0; i < SHADERS; i++) {
+        const char *path = i ? "sdmc:/3ds/BlockWorld3D/shaders/clearday.txt" : "sdmc:/3ds/BlockWorld3D/shaders/aether.txt";
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        Shader s;
+        int n = 0;
+        while (n < 10 && fscanf(f, " %d ,", &s.v[n]) == 1 && s.v[n] >= 0 && s.v[n] <= 255) n++;
+        if (n == 10) shaderPacks[i] = s;
+        fclose(f);
+    }
+    if (FILE *f = fopen("sdmc:/3ds/BlockWorld3D/shop.cfg", "r")) {
+        if (fscanf(f, "%d %d %d", &coins, &owned, &shaderPick) != 3) { coins = 50; owned = shaderPick = 0; }
+        fclose(f);
+    }
+    if (shaderPick < 0 || shaderPick > SHADERS || (shaderPick && !(owned & shaderBit(shaderPick - 1)))) shaderPick = 0;
+}
+static void saveShop() {
+    if (FILE *f = fopen("sdmc:/3ds/BlockWorld3D/shop.cfg", "w")) {
+        fprintf(f, "%d %d %d\n", coins, owned, shaderPick);
+        fclose(f);
+    }
+}
+
+static int barStart = 0; // first block shown on the 9 slot hotbar
+static void drawMySkin(float cx, float y, float s); // your skin, from skin.h
+static void scene(int frame, float left); // the main menu panorama, from main.cpp
+namespace bw {
+struct Save { u32 magic; float x, y, z, yaw, pitch, time; int health, hunger, apples, creative, sticks, pickaxe, have[32]; };
+const u32 MAGIC = 0x34575742, OLDMAGIC = 0x33575742; // old worlds were 48 x 48
+const int W = 80, H = 24, D = 80;
+static unsigned char map[W][H][D];
+static unsigned char off[W][H][D]; // lantern, candle, TV: 1 = switched off. Wheat: how far it has grown
+enum { AIR, GRASS, DIRT, STONE, WOOD, LEAF, PLANK, SAND, GLASS, ROSE, DAISY, TORCH, WATER, BED, TABLE, CHAIR, RUG, LANTERN, DRESSER, STOOL, SHELF, POT, PAINTING, CANDLE, VINES, BIRCH, OAK, REDWOOD, SOFA, ARMCHAIR, ROCKER, TV, LOWTABLE, CURTAIN, FRIDGE, STOVE, SINK, MICROWAVE, FARMLAND, CROP, CARROT, POTATO, TOMATO, CABBAGE, SEAGRASS, DOOR, CHEST, PLANKP, LOGP, LEAFP, FENCEP, BLOOM, DOORP, TYPES };
+static bool isDoor(int t) { return t == DOOR || t == DOORP; }
+static bool tropical = false;       // set per world before it opens
+static bool fancyWater = true;      // waves and sparkles. Chat: /water on or off
+static u32 handColor = 0xFF87AFE6;  // the character's skin, set by main.cpp
+static bool isWet(int t) { return t == WATER || t == SEAGRASS; }
+const int RIPE = 90; // growth needed before wheat is ready
+static bool isCrop(int t) { return t >= CROP && t <= CABBAGE; } // CROP is wheat
+// full blocks (new ones go at the end so old saved worlds keep their numbers)
+static bool isCube(int t) { return (t > AIR && t < ROSE) || (t >= BIRCH && t <= REDWOOD) || t == FARMLAND || (t >= PLANKP && t <= LEAFP); }
+static bool isTop(int t) { return t == TABLE || t == DRESSER || t == LOWTABLE || t == STOVE || t == SINK; } // things can sit on these
+static int menuPage(int t) { return t >= PLANKP ? 4 : t == DOOR || t == CHEST ? 3 : t < BED ? 0 : t < BIRCH ? 1 : t <= REDWOOD ? 3 : 2; } // blocks, home, more, woods
+
+static int get(int x, int y, int z) {
+    if (y >= H) return AIR;
+    if (x < 0 || z < 0 || y < 0 || x >= W || z >= D) return STONE;
+    return map[x][y][z];
+}
+static float rnd(int x, int z, unsigned seed) {
+    unsigned n = x * 374761393u + z * 668265263u + seed * 1442695041u;
+    n = (n ^ (n >> 13)) * 1274126177u;
+    return ((n >> 8) & 1023) / 1023.0f;
+}
+static void jungleTree(int x, int z, int tall, int &vines) {
+    int y = H - 1;
+    while (y > 0 && !map[x][y][z]) y--;
+    if ((map[x][y][z] != GRASS && map[x][y][z] != SAND) || y + tall + 2 >= H) return;
+    int top = y + tall;
+    for (int dx = -2; dx <= 2; dx++)
+        for (int dz = -2; dz <= 2; dz++)
+            for (int dy = -1; dy <= 1; dy++) {
+                int px = x + dx, pz = z + dz;
+                if (px < 0 || pz < 0 || px >= W || pz >= D || abs(dx) + abs(dz) > (dy == 1 ? 2 : 3)) continue;
+                if (!map[px][top + dy][pz]) map[px][top + dy][pz] = LEAF;
+            }
+    for (int i = y + 1; i <= top; i++) map[x][i][z] = WOOD;
+    for (int dx = -2; dx <= 2; dx++) // vines hang from the edge of the leaves
+        for (int dz = -2; dz <= 2; dz++) {
+            int px = x + dx, pz = z + dz;
+            if (abs(dx) + abs(dz) != 3 || px < 0 || pz < 0 || px >= W || pz >= D || map[px][top - 1][pz] != LEAF) continue;
+            int length = 1 + (int)(rnd(px, pz, 91) * 3);
+            for (int k = 2; k < 2 + length && vines < 45 && !map[px][top - k][pz]; k++, vines++) map[px][top - k][pz] = VINES;
+        }
+}
+// a lagoon: beach behind you, an island ahead and a cliff beyond it
+static void generateTropical(unsigned seed) {
+    for (int x = 0; x < W; x++)
+        for (int z = 0; z < D; z++) {
+            int gx = x / 8, gz = z / 8;
+            float fx = (x % 8) / 8.0f, fz = (z % 8) / 8.0f;
+            float a = rnd(gx, gz, seed) * (1 - fx) + rnd(gx + 1, gz, seed) * fx;
+            float b = rnd(gx, gz + 1, seed) * (1 - fx) + rnd(gx + 1, gz + 1, seed) * fx;
+            float n = a * (1 - fz) + b * fz;
+            float height = 2.5f + n * 3;
+            auto raise = [&](float to) { if (to > height) height = to; };
+            raise(z <= 6 ? 7.4f : 7.4f - (z - 6) * 0.7f);            // beach
+            int edge = x < W - 1 - x ? x : W - 1 - x;
+            raise(9 - edge * 0.6f + n);                              // side shores
+            float island = sqrtf((x - 26.0f) * (x - 26.0f) + (z - 28.0f) * (z - 28.0f));
+            raise(10.8f - island * 0.5f);
+            float cliff = sqrtf((x - 19.0f) * (x - 19.0f) + (z - 43.0f) * (z - 43.0f));
+            raise(19 + n * 2 - cliff);
+            raise(8.2f - sqrtf((x - 20.0f) * (x - 20.0f) + (z - 10.0f) * (z - 10.0f)) * 0.8f); // two little headlands
+            raise(8.0f - sqrtf((x - 31.0f) * (x - 31.0f) + (z - 14.0f) * (z - 14.0f)) * 0.8f);
+            int h = (int)height;
+            for (int y = 0; y <= h && y < H; y++)
+                map[x][y][z] = h <= 7 && y > h - 3 ? SAND : h >= 14 && rnd(x, z, seed + 5) < 0.45f ? STONE : y == h ? GRASS : y <= 7 ? SAND : STONE;
+            for (int y = 6; y > 0 && !map[x][y][z]; y--) map[x][y][z] = WATER;
+            if (h < 5 && h > 0 && rnd(x, z, seed + 31) < 0.22f) map[x][h + 1][z] = SEAGRASS;
+        }
+    int vines = 0;
+    const int spot[10][3] = {{20, 10, 5}, {31, 14, 5}, {25, 27, 6}, {29, 30, 5}, {22, 30, 4}, {28, 25, 4}, {4, 16, 5}, {43, 18, 6}, {4, 30, 4}, {18, 42, 4}};
+    for (auto &t : spot) jungleTree(t[0], t[1], t[2], vines);
+    for (int x = 1; x < W - 1; x++) // bushes
+        for (int z = 10; z < D - 1; z++)
+            for (int y = 7; y < H - 1; y++)
+                if (map[x][y][z] == GRASS && !map[x][y + 1][z] && rnd(x, z, seed + 77) < 0.18f) map[x][y + 1][z] = LEAF;
+    for (int x = 2; x < W - 2; x += 5)
+        for (int z = 10; z < D - 2; z += 5)
+            if ((x < 8 || x > W - 9 || z > 36) && rnd(x, z, seed + 9) < 0.55f) jungleTree(x, z, 3 + (int)(rnd(x, z, seed + 10) * 3), vines);
+}
+// one pixel of water: smooth and soft, with one gentle moving ripple (r, g, b, alpha)
+static u32 lagoonPixel(int px, int py, float time) {
+    const float k = 0.3927f; // one wave per tile, so the edges match
+    float h = 0.5f + 0.5f * sinf(py * k + sinf(px * k + time * 0.8f) * 0.8f + time * 1.3f);
+    h *= h; // soft light crests, no dark lines
+    u32 r = (u32)(218 + 30 * h), g = (u32)(232 + 20 * h), b = (u32)(238 + 16 * h);
+    return r << 24 | g << 16 | b << 8 | (u32)(208 + 14 * h);
+}
+static void animateWater(C3D_Tex *tex, float time) {
+    u32 *out = (u32 *)tex->data;
+    for (int y = 48; y < 64; y++)
+        for (int x = 16; x < 32; x++) { // tile 13
+            int m = 0;
+            for (int b = 0; b < 3; b++) m |= ((x >> b) & 1) << (2 * b) | ((y >> b) & 1) << (2 * b + 1);
+            out[((y / 8) * 8 + x / 8) * 64 + m] = lagoonPixel(x % 16, y % 16, time);
+        }
+    C3D_TexFlush(tex);
+}
+// 0 = meadow, 1 = lagoon. The far side of each world is the lagoon, with a smooth edge between
+static float lagoonAmount(int x, int z) {
+    float t = (z - (D - 21) + sinf(x * 0.3f) * 2) / 6.0f;
+    return t < 0 ? 0 : t > 1 ? 1 : t;
+}
+static void generate(unsigned seed) {
+    memset(map, 0, sizeof(map));
+    if (tropical) { generateTropical(seed); return; }
+    for (int x = 0; x < W; x++)
+        for (int z = 0; z < D; z++) {
+            int gx = x / 8, gz = z / 8;
+            float fx = (x % 8) / 8.0f, fz = (z % 8) / 8.0f;
+            float a = rnd(gx, gz, seed) * (1 - fx) + rnd(gx + 1, gz, seed) * fx;
+            float b = rnd(gx, gz + 1, seed) * (1 - fx) + rnd(gx + 1, gz + 1, seed) * fx;
+            float n = a * (1 - fz) + b * fz;
+            float height = 4 + n * 8;
+            float t = lagoonAmount(x, z);
+            if (t > 0) { // lagoon biome: shallow sea with a sandy island
+                float sea = 2.5f + n * 2.5f;
+                float island = 9.5f - sqrtf((x - W / 2.0f) * (x - W / 2.0f) + (z - (D - 9.0f)) * (z - (D - 9.0f))) * 0.55f;
+                if (island > sea) sea = island;
+                height += (sea - height) * t;
+            }
+            int h = (int)height;
+            bool beach = h <= 6 || (t > 0.5f && h <= 8);
+            for (int y = 0; y <= h; y++) map[x][y][z] = beach && y > h - 3 ? SAND : y == h ? GRASS : y > h - 3 ? DIRT : STONE;
+        }
+    for (int x = 3; x < W - 3; x += 7)
+        for (int z = 3; z < D - 3; z += 7) {
+            if (rnd(x, z, seed + 7) < 0.5f) continue;
+            {
+                int top = H - 1;
+                while (top > 0 && !map[x][top][z]) top--;
+                if (map[x][top][z] == SAND) continue; // no trees on beaches
+            }
+            if (abs(x - W / 2) < 5 && abs(z - D / 2) < 5) continue; // keep spawn clear
+            int y = H - 1;
+            while (y > 0 && !map[x][y][z]) y--;
+            for (int dx = -2; dx <= 2; dx++)
+                for (int dz = -2; dz <= 2; dz++)
+                    for (int dy = 3; dy <= 5; dy++)
+                        if (dy < 5 || (dx * dx <= 1 && dz * dz <= 1)) map[x + dx][y + dy][z + dz] = x < W * 3 / 8 ? LEAFP : LEAF;
+            for (int i = 1; i <= 4; i++) map[x][y + i][z] = x < W * 3 / 8 ? LOGP : WOOD;
+        }
+    for (int x = 0; x < W; x++)
+        for (int z = 0; z < D; z++) {
+            if (rnd(x, z, seed + 23) > (x < W * 3 / 8 ? 0.12f : 0.04f)) continue;
+            int y = H - 2;
+            while (y > 0 && !map[x][y][z]) y--;
+            if (map[x][y][z] == GRASS) map[x][y + 1][z] = x < W * 3 / 8 ? BLOOM : rnd(x, z, seed + 24) < 0.5f ? ROSE : DAISY;
+        }
+    for (int x = 0; x < W; x++) // lakes fill the low ground
+        for (int z = 0; z < D; z++)
+            for (int y = 6; y > 0 && !map[x][y][z]; y--) map[x][y][z] = WATER;
+    for (int x = 0; x < W; x++) // lagoon seagrass grows on the sea floor
+        for (int z = 0; z < D; z++)
+            for (int y = 1; y < 5; y++)
+                if (lagoonAmount(x, z) > 0.5f && map[x][y][z] == SAND && map[x][y + 1][z] == WATER && rnd(x, z, seed + 31) < 0.2f)
+                    map[x][y + 1][z] = SEAGRASS;
+    int vines = 0; // tall jungle trees on the island and the shores
+    const int spot[6][2] = {{22, 38}, {27, 41}, {24, 43}, {5, 36}, {42, 34}, {20, 40}};
+    for (auto &p : spot) jungleTree(p[0] + (W - 48) / 2, p[1] + D - 48, 4 + (int)(rnd(p[0], p[1], seed + 10) * 2), vines);
+}
+
+struct Hit { int block, side; float dist; int cell[3], prev[3]; };
+
+static Hit trace(const float *o, const float *d, float maxDist) {
+    Hit r = {AIR, 0, maxDist, {0, 0, 0}, {0, 0, 0}};
+    int c[3], step[3];
+    float next[3], delta[3];
+    for (int i = 0; i < 3; i++) {
+        c[i] = (int)floorf(o[i]);
+        step[i] = d[i] < 0 ? -1 : 1;
+        delta[i] = d[i] == 0 ? 1e9f : fabsf(1.0f / d[i]);
+        next[i] = (d[i] < 0 ? o[i] - c[i] : c[i] + 1 - o[i]) * delta[i];
+    }
+    while (true) {
+        int i = next[0] < next[1] ? (next[0] < next[2] ? 0 : 2) : (next[1] < next[2] ? 1 : 2);
+        if (next[i] > maxDist) return r;
+        memcpy(r.prev, c, sizeof(c));
+        c[i] += step[i];
+        if (c[0] < 0 || c[2] < 0 || c[1] < 0 || c[0] >= W || c[2] >= D) return r;
+        int found = get(c[0], c[1], c[2]);
+        if (found && found != WATER) {
+            r.block = map[c[0]][c[1]][c[2]];
+            r.side = i;
+            r.dist = next[i];
+            memcpy(r.cell, c, sizeof(c));
+            return r;
+        }
+        next[i] += delta[i];
+    }
+}
+
+static bool blocked(float x, float y, float z) {
+    for (float dx = -0.25f; dx < 0.3f; dx += 0.5f)
+        for (float dz = -0.25f; dz < 0.3f; dz += 0.5f)
+            for (float dy = 0; dy < 1.8f; dy += 0.85f)
+                {
+                    int b = get((int)floorf(x + dx), (int)floorf(y + dy), (int)floorf(z + dz));
+                    if (isCube(b)) return true;
+                    if (b == FENCEP) return true;
+                    if (isDoor(b) && !off[(int)floorf(x + dx)][(int)floorf(y + dy)][(int)floorf(z + dz)]) return true; // closed door
+                }
+    return false;
+}
+
+static bool solidAt(int x, int y, int z) { int b = get(x, y, z); return isCube(b); }
+
+static bool isSeat(int t) { return t == CHAIR || t == STOOL || t == SOFA || t == ARMCHAIR || t == ROCKER; }
+static bool isSwitch(int t) { return t == LANTERN || t == CANDLE || t == TV; }
+// furniture turns its back to the nearest wall
+static int facing(int x, int y, int z) {
+    return solidAt(x, y, z - 1) ? 0 : solidAt(x - 1, y, z) ? 1 : solidAt(x, y, z + 1) ? 2 : solidAt(x + 1, y, z) ? 3 : 0;
+}
+
+// where each thing is allowed to be placed
+static bool supported(int t, int x, int y, int z) {
+    bool floor = solidAt(x, y - 1, z), top = isTop(get(x, y - 1, z));
+    bool wall = solidAt(x - 1, y, z) || solidAt(x + 1, y, z) || solidAt(x, y, z - 1) || solidAt(x, y, z + 1);
+    bool above = solidAt(x, y + 1, z);
+    if (t == PAINTING || t == CURTAIN) return wall;
+    if (t == SHELF) return wall || floor;
+    if (t == VINES) return wall || above || get(x, y + 1, z) == VINES;
+    if (t == LANTERN) return floor || top || above;
+    if (t == CANDLE || t == POT || t == TV || t == MICROWAVE) return floor || top;
+    if (isDoor(t)) return floor && y + 1 < H && !get(x, y + 1, z); // two blocks tall
+    if (t == TORCH || t >= BED) return floor;
+    return get(x, y - 1, z) == GRASS || get(x, y - 1, z) == DIRT; // flowers
+}
+
+struct Vtx { float x, y, z, u, v; u8 r, g, b, a; };
+
+// grass top, grass side, dirt (from the user's pictures)
+static const u32 art[3][256] = {
+{0x73B74A,0x77B64D,0x72B44A,0x65A73D,0x65A73D,0x70AF46,0x609F36,0x6EAD44,0x80BF56,0x75B74D,0x69AB41,0x68A73E,0x6AA940,0x62A138,0x529128,0x71B047,
+0x76B84E,0x72B148,0x8BB859,0x81AE4F,0x84B051,0x5F9E35,0x69A83F,0x64A33A,0x5F9E35,0x93C262,0x90C05D,0x74B34B,0x63A63C,0x6CAB42,0x69A83F,0x6DAF45,
+0x8DBF5E,0xA5D474,0x9CCB6B,0x63A53B,0x68AA40,0x69A83F,0x71B047,0x71B047,0x74B34A,0x7EC056,0x94C061,0x97C668,0x65A73D,0x58972E,0x62A138,0xA6CF73,
+0x52952C,0x65A73D,0x67A93F,0x76B84E,0x70B248,0x78B74E,0x5D9C33,0x59982F,0x66A53C,0x63A239,0x6AA941,0x76B74F,0x6FAE45,0x6BAA41,0x70AF46,0x5C9E34,
+0x82C659,0x64A33A,0x99C667,0x60A437,0x97C465,0x98C767,0x729F40,0x98C767,0xA7D276,0x55942B,0x62A139,0x91C062,0x97C465,0x5F9E35,0x6AA940,0x71B047,
+0x79BD50,0x75B44B,0x56982E,0x95BC5F,0x5EA137,0x73B64C,0x76B44F,0x87B656,0x64A93F,0x75B44B,0x66A83C,0x64A33B,0x57962D,0x66A83E,0x6EAD44,0x76B54C,
+0x5C9E32,0x87B354,0x90C05D,0x70AF46,0x74B149,0x64A33A,0x6CAB42,0x5EA036,0x65A43B,0x65A73B,0x9FCE6E,0x96C565,0x71B349,0x93BE62,0x7AB950,0x7CA94A,
+0x6FB145,0x6BAA41,0x87B354,0x6CAB43,0x71B048,0x5C9B32,0x88C75F,0x63A23A,0x7AB951,0x98C767,0x66A53C,0x609F36,0x71B349,0x8AB959,0x5EA137,0x96C364,
+0x60A236,0x8AB355,0xA0CD6E,0x96C565,0x99C667,0x60A339,0x98C568,0x88B759,0xA1CE6F,0x94C162,0x63A43C,0x73B249,0x66A83E,0x7BAA4A,0x5EA137,0x5D9C33,
+0x77B94D,0x60A339,0xA1D070,0x6BAC44,0x6BAD43,0x82B151,0x95C562,0x5D9E36,0x64A63C,0x72B148,0x74B34A,0x8AC960,0x6EB046,0x9ECD6D,0x6EB147,0x61A037,
+0x7BBD51,0x88B855,0x75B74D,0x92BB5D,0x61A43A,0xA3D071,0x6DB046,0x7FAC4D,0xAAD77A,0x5A9930,0x87C65D,0x64A33A,0x70AF46,0x66A93F,0x68A53D,0x72B148,
+0x66A83E,0x97C465,0x65A73B,0x8FBC5D,0x78B74E,0x65A43B,0x74B34A,0x69A83F,0x77B64D,0x73B249,0x6DAC43,0x5C9B32,0x5EA036,0x5EA036,0x5C9E34,0x6EAD44,
+0xA6D877,0x76B84E,0x61A337,0x70AA44,0x7AB950,0x73B249,0x66A53C,0x5B9A32,0x438219,0x72B148,0x6CA941,0x5E9D34,0x85B454,0x91BE5F,0x5E9B34,0x69A83F,
+0xA1D372,0x94C162,0x57962D,0x56952C,0x5F9E35,0x61A037,0x62A138,0xAFDE7E,0x89B858,0xB2E181,0x94C162,0x7DBC53,0x7FC157,0x67A93F,0x94C061,0x9BCA6A,
+0x92C05D,0x8AB959,0x69A83F,0x5B9E34,0xA0CC6D,0x94C461,0x75B44B,0x6FB248,0x62A138,0x76B54C,0x77B64D,0x69A83F,0x98C067,0x88B556,0x68A73E,0x8FBB5C,
+0x65A93A,0x77B64D,0x69A83F,0x508F26,0x86C55C,0x79B84F,0x76B34C,0xA6D376,0x6CAF45,0xACD77B,0x5B9D33,0x62A138,0x65A43B,0x71B047,0x68A73E,0x80BF56},
+{0x75B44B,0x77B64D,0x74B34A,0x67A63D,0x67A63D,0x70AF46,0x609F36,0x6DAC43,0x7FBE55,0x77B64D,0x6BAA41,0x68A73E,0x6AA940,0x62A138,0x519027,0x6EAD44,
+0x76B54C,0x6DAC43,0x8AB959,0x81B050,0x83B252,0x593D28,0x69A83F,0x63A239,0x609F36,0x93C262,0x90BF5F,0x74B34A,0x62A138,0x6DAC43,0x68A73E,0x6CAB42,
+0x8DBC5C,0x593D28,0x9CCB6B,0x65A43B,0x6AA940,0x593D28,0x71B047,0x593D28,0x75B44B,0x80BF56,0x92C161,0x97C666,0x593D28,0x58972E,0x61A037,0x593D28,
+0x593D28,0x6C6C6C,0x593D28,0x593D28,0x72B148,0x593D28,0x593D28,0x593D28,0x609F36,0x593D28,0x6EAD44,0x593D28,0x79563A,0x593D28,0x593D28,0x79563A,
+0x976C4A,0x79563A,0x976C4A,0xB9855D,0x593D28,0x976C4A,0x79563A,0x79563A,0x593D28,0x593D28,0x593D28,0x6C6C6C,0x79563A,0x976C4A,0x593D28,0x79563A,
+0x79563A,0x593D28,0x976C4A,0x976C4A,0x79563A,0x976C4A,0x593D28,0x593D28,0x593D28,0x79563A,0x79563A,0x593D28,0x79563A,0x79563A,0x79563A,0xB9855D,
+0xB9855D,0x79563A,0x79563A,0x79563A,0x878787,0x79563A,0x79563A,0xB9855D,0xB9855D,0x79563A,0xB9855D,0xB9855D,0x79563A,0x976C4A,0x79563A,0x976C4A,
+0x79563A,0x79563A,0xB9855D,0xB9855D,0x976C4A,0x976C4A,0x79563A,0x79563A,0x976C4A,0x593D28,0x976C4A,0x976C4A,0x79563A,0x79563A,0x976C4A,0x976C4A,
+0x976C4A,0x79563A,0x79563A,0x976C4A,0x79563A,0x976C4A,0x79563A,0x593D28,0x79563A,0x976C4A,0x976C4A,0x79563A,0x79563A,0x79563A,0x593D28,0x79563A,
+0x79563A,0x976C4A,0x593D28,0x79563A,0x79563A,0x593D28,0x593D28,0x79563A,0x79563A,0x79563A,0x79563A,0x79563A,0xB9855D,0xB9855D,0x79563A,0x976C4A,
+0x79563A,0x976C4A,0x79563A,0xB9855D,0xB9855D,0x79563A,0xB9855D,0x976C4A,0x593D28,0xB9855D,0xB9855D,0x593D28,0x976C4A,0x976C4A,0x878787,0x79563A,
+0x976C4A,0x79563A,0x79563A,0x976C4A,0x976C4A,0xB9855D,0x79563A,0x976C4A,0x6C6C6C,0x976C4A,0x976C4A,0x79563A,0x593D28,0x976C4A,0x79563A,0x593D28,
+0x79563A,0x593D28,0x976C4A,0x79563A,0x976C4A,0x976C4A,0xB9855D,0x79563A,0x79563A,0x79563A,0x79563A,0x79563A,0x79563A,0x79563A,0xB9855D,0xB9855D,
+0x79563A,0x976C4A,0x79563A,0x79563A,0x745843,0x79563A,0x976C4A,0x976C4A,0x79563A,0x593D28,0xB9855D,0x593D28,0x79563A,0xB9855D,0x976C4A,0x976C4A,
+0x976C4A,0x79563A,0x593D28,0xB9855D,0x79563A,0x593D28,0x79563A,0x593D28,0xB9855D,0xB9855D,0x79563A,0x976C4A,0x79563A,0x79563A,0x976C4A,0x976C4A,
+0x976C4A,0x79563A,0xB9855D,0x976C4A,0x976C4A,0x79563A,0x878787,0x79563A,0x976C4A,0x976C4A,0x79563A,0x79563A,0x976C4A,0x976C4A,0x79563A,0x593D28},
+{0xC18759,0x956C4C,0x986C49,0x79563A,0x79563A,0xBC865A,0x966B4B,0x946D4E,0x7A553A,0x79553B,0x593E2B,0x7A5538,0x77553A,0xBA875C,0x78543C,0xBD8556,
+0x775235,0x996E4C,0x573D2C,0x775235,0x79543A,0x936744,0x86878B,0x593825,0x73533A,0xBB885B,0x9A6E4B,0x79563A,0x7A583F,0x996D48,0x544035,0x5A3D2D,
+0xBD8759,0x79553B,0x7C5538,0x573D2E,0xBB865A,0x77573E,0x795535,0x7D5639,0xBC865A,0x775539,0x79563A,0x79563A,0x583D2A,0x573B26,0xBD8758,0x755338,
+0x986A46,0x676E74,0xBC855C,0x78543A,0x976C49,0x583D28,0x78543A,0xC18A61,0x956A48,0x996C4B,0x79563A,0x9B6B45,0x7B563B,0xBA8456,0x9B6F4C,0x765238,
+0x976B46,0x7B573D,0x976C49,0xBD8457,0x583D2A,0x976B48,0x79563A,0x79563A,0x956E47,0x583D2C,0x7A5538,0x696C71,0x795437,0x976C49,0x573C2B,0x765337,
+0x775438,0x5A3E28,0x976C49,0x906845,0x7B5639,0x9A6C48,0x573D26,0x563D27,0x593E2D,0x7A553A,0x76563F,0x5B3C27,0x765337,0x78563A,0x764E34,0xBB8257,
+0xBF8659,0x59402A,0x77553A,0x7D5436,0x84878C,0x795638,0x785539,0xBE8657,0xBB845B,0x77553C,0xBA855B,0xBA855B,0x77553A,0x986D4B,0x7A563C,0x966B4B,
+0xB58966,0x795940,0xBB8559,0xB88357,0x986D4B,0x986C49,0x79563A,0x775238,0x986D4B,0x583E2D,0x986D4A,0x986D4D,0x7A573B,0x7A573B,0x976743,0x976B48,
+0x976B48,0x77573E,0x785539,0x946845,0x79563A,0x9C7049,0x7B5437,0x5A3F2C,0x7B573D,0x976C4A,0x986C49,0x79563A,0x79573C,0x77553A,0x573C2B,0x775235,
+0x976B48,0x976C49,0x583C27,0x79563A,0x79563A,0x573D2C,0x5A3E29,0x7B5437,0x78563A,0x79563A,0x79563A,0x79563A,0xBF8758,0xBA875A,0x77553C,0x976B48,
+0x976B48,0x946B4B,0x795839,0xBA8458,0xBA8458,0x745237,0xBE855A,0x986D4A,0x5A3E29,0xBB8559,0xBC8155,0x78563A,0x966B49,0x996B49,0x838A90,0x765230,
+0x986A48,0x78563B,0x7A553A,0x976C4A,0x976C4A,0xB9845A,0x7A563C,0x956A47,0x666D73,0x986B4A,0x976C4A,0x79563A,0x583D28,0x956D49,0x7B573D,0x593E2B,
+0x765134,0x57402E,0x966B49,0x7B573D,0x976C49,0x9A6F4C,0xBC855C,0x7A5C42,0x7D5436,0x78563A,0x79573C,0x79563A,0x765337,0x77583B,0xB67F56,0xBC8358,
+0x775235,0x976A49,0x79563A,0x785539,0x735847,0x79573B,0x976C4A,0x996D4A,0x785539,0x583D2C,0xBE8456,0x593C2A,0x795638,0xBB845B,0x966E4B,0x946B4B,
+0x976B48,0x77553A,0x553E2C,0xB67F56,0x78563D,0x593A25,0x7A5538,0x563F2D,0x79563A,0x775539,0x7F5B41,0x573D2C,0x78563A,0x78563B,0x986A46,0x976A49,
+0x976B48,0x78543A,0xBC875F,0x976C4A,0x976C4A,0x7B5639,0x88888A,0x9A6E4B,0x976C4A,0x986C49,0x79563A,0x79563A,0x976B48,0x976C4A,0x7A583D,0x593E29},
+};
+
+// 64x256 atlas of 16x16 tiles: 0 grass top, 1 grass side, 2 dirt, 3 stone, 4 bark, 5 leaves, 6 log end, 16 birch, 17 oak, 18 redwood
+static void makeTexture(C3D_Tex *tex, const int rgb[][3]) {
+    u32 *out = (u32 *)tex->data;
+    static u8 mod[16][768]; // textures painted in the Mod Maker
+    bool has[64] = {};
+    for (const std::string &dir : worldDirs) // later folders replace earlier ones
+        for (int i = 0; i < 9; i++) {
+            char path[128];
+            u8 pix[768];
+            snprintf(path, sizeof(path), "%s/block%d.bin", dir.c_str(), i);
+            if (FILE *f = fopen(path, "rb")) {
+                if (fread(pix, 768, 1, f) == 1) { memcpy(mod[i], pix, 768); has[i] = true; }
+                fclose(f);
+            }
+        }
+    for (int y = 0; y < 256; y++)
+    for (int x = 0; x < 64; x++) {
+        int tile = y / 16 * 4 + x / 16, px = x % 16, py = y % 16;
+        int type = tile == 0 ? GRASS : tile == 1 || tile == 2 ? DIRT : tile < TYPES ? tile : STONE;
+        if (tile == 1 && py < 3 + (int)(rnd(px, 0, 5) * 3)) type = GRASS; // jagged edge
+        int noise = 80 + (int)(rnd(x, y, 1234) * 40);
+        if (tile == 4) noise = 75 + (int)(rnd(px, 3, 8) * 35) + (int)(rnd(x, y, 2) * 10); // bark stripes
+        int c[3];
+        for (int k = 0; k < 3; k++) c[k] = rgb[type][k] * noise / 100;
+        if (type == DIRT && rnd(x, y, 77) < 0.04f) c[0] = c[1] = c[2] = 100; // pebbles
+        for (int k = 0; k < 3; k++) if (c[k] > 255) c[k] = 255;
+        if (tile < 3) // exact pixels
+            for (int k = 0; k < 3; k++) c[k] = (art[tile][py * 16 + px] >> (16 - 8 * k)) & 255;
+        if (tile == 4) { // bark: long, clean vertical lines
+            const int tone[16] = {1,2,0,1,2,1,0,2,1,1,0,2,1,0,2,1};
+            const int pal[3][3] = {{92, 66, 38}, {128, 96, 56}, {150, 115, 68}};
+            int t = tone[px];
+            if ((py + px * 5) % 11 == 0) t = 1; // break up the lines
+            for (int k = 0; k < 3; k++) c[k] = pal[t][k] + (int)(rnd(x, y, 8) * 6);
+        }
+        if (tile == 6) { // cut end: bark border and rings
+            int dx = abs(2 * px - 15), dy = abs(2 * py - 15), ring = (dx > dy ? dx : dy) / 2;
+            int n = (int)(rnd(x, y, 9) * 10);
+            bool dark = ring == 7 || ring == 5 || ring == 2;
+            c[0] = (ring == 7 ? 90 : dark ? 158 : 190) + n;
+            c[1] = (ring == 7 ? 64 : dark ? 122 : 154) + n;
+            c[2] = (ring == 7 ? 38 : dark ? 74 : 98) + n / 2;
+        }
+        if (tile == 5) { // leaves: soft 2x2 clusters in close shades of green
+            const int pal[4][3] = {{190, 92, 135}, {225, 128, 170}, {244, 162, 196}, {255, 200, 220}};
+            int t = (int)(rnd((px + py / 2 % 2) / 2, py / 2, 41) * 3.99f);
+            for (int k = 0; k < 3; k++) c[k] = pal[t][k];
+        }
+        if (tile == 7) { // planks: wide boards, soft seams, long grain
+            int board = py / 4;
+            const int tone[4] = {4, -5, 1, -2};
+            bool seam = py % 4 == 3 || (px == (board == 0 ? 3 : 11) && board % 2 == 0);
+            int grain = (int)(rnd((px + board * 3) / 5, py, 15) * 9) - 4;
+            int n = tone[board] + grain - (seam ? 24 : 0);
+            c[0] = 146 + n; c[1] = 102 + n; c[2] = 64 + n * 2 / 3;
+        }
+        if (tile == 16) { // birch: pale boards
+            int n = (int)(rnd(px / 6, py, 31) * 8) + (py / 4 % 2) * 5 - (py % 4 == 3 ? 24 : 0);
+            c[0] = 208 + n; c[1] = 188 + n; c[2] = 152 + n;
+        }
+        if (tile == 17) { // honey oak: upright grain
+            int n = (int)(rnd(px, 1, 33) * 20) + (int)(rnd(px, py / 5, 34) * 8) - (px == 0 ? 16 : 0);
+            c[0] = 176 + n; c[1] = 116 + n; c[2] = 62 + n / 2;
+        }
+        if (tile == 18) { // redwood: thin reddish boards
+            int n = (int)(rnd(px / 7, py, 35) * 9) - (py % 4 == 3 ? 26 : 0);
+            c[0] = 154 + n; c[1] = 90 + n; c[2] = 68 + n;
+        }
+        if (tile == 19) { // lantern glass: bright middle, amber edges, window bars
+            int dx = abs(2 * px - 15), dy = abs(2 * py - 15), ring = (dx > dy ? dx : dy) / 2;
+            bool bar = ring == 7 || px == 7 || py == 7;
+            c[0] = bar ? 190 : 255; c[1] = bar ? 112 : 244 - ring * 12; c[2] = bar ? 40 : 170 - ring * 18;
+        }
+        if (tile == 20) { // dark iron-bound wood
+            int n = (int)(rnd(x, y, 41) * 12) + (py % 8 == 0 ? 14 : 0);
+            c[0] = 58 + n; c[1] = 40 + n; c[2] = 32 + n;
+        }
+        if (tile >= 21 && tile <= 26) { // lilac grey, blue, white, terracotta, honey wood, mahogany
+            const int paint[6][3] = {{198, 188, 218}, {48, 140, 190}, {240, 242, 244}, {222, 122, 84}, {232, 188, 102}, {128, 66, 48}};
+            int n = (int)(rnd(x, y, 51) * 8) - 4;
+            if (tile >= 25 && py % 5 == 4) n -= 18; // wood grain
+            if (py == 0 || px == 0) n += 16;          // light top edge, dark bottom edge
+            if (py >= 14 || px == 15) n -= 26;
+            if (tile <= 22 || tile == 24) { // woven fabric with a stitched border
+                n += (px / 2 + py / 2) % 2 ? 6 : -6;
+                if ((px == 2 || px == 13) && py % 3 && py > 1 && py < 14) n -= 24;
+                if ((py == 2 || py == 12) && px % 3 && px > 1 && px < 14) n -= 24;
+            }
+            for (int k = 0; k < 3; k++) { c[k] = paint[tile - 21][k] + n; if (c[k] > 255) c[k] = 255; if (c[k] < 0) c[k] = 0; }
+        }
+        int alpha = 255;
+        if (tile == 31) { // tilled soil with furrows
+            int n = (int)(rnd(x, y, 61) * 12) - (px % 4 == 0 ? 28 : 0);
+            c[0] = 108 + n; c[1] = 74 + n; c[2] = 48 + n;
+        }
+        if (tile >= 27 && tile <= 30) { // wheat, four stages
+            const int tall[4] = {4, 7, 11, 14};
+            int top = 16 - tall[tile - 27];
+            bool stalk = px % 3 == 2 && py >= top;
+            bool leaf = px % 3 == 0 && py % 4 == 1 && py > top;
+            bool head = tile == 30 && px % 3 != 0 && py >= top && py < top + 5;
+            alpha = stalk || leaf || head ? 255 : 0;
+            int n = (int)(rnd(x, y, 62) * 24);
+            if (tile == 30) { c[0] = 204 + n; c[1] = 164 + n; c[2] = 52 + n; }
+            else { c[0] = 56 + n + (tile - 27) * 16; c[1] = 140 + n; c[2] = 40 + n / 2; }
+        }
+        if (tile >= 32 && tile <= 47) { // carrot, potato, tomato, cabbage: four stages each
+            int kind = (tile - 32) / 4, stage = (tile - 32) % 4, n = (int)(rnd(x, y, 63) * 24);
+            int dx = abs(px - 4) < abs(px - 11) ? abs(px - 4) : abs(px - 11); // two plants per picture
+            alpha = 0;
+            auto dot = [&](bool on, int r, int g, int b) {
+                if (on) { c[0] = r + n; c[1] = g + n; c[2] = b + n / 2; alpha = 255; }
+            };
+            if (kind == 0) { // carrot: feathery leaves, orange roots when ripe
+                const int tall[4] = {4, 7, 10, 12};
+                dot(py >= 16 - tall[stage] && (dx == 0 || (dx <= 2 && (py + dx) % 3 == 0)), 60, 150, 40);
+                dot(stage == 3 && py >= 11 && dx <= (py < 14 ? 1 : 0), 220, 110, 20);
+            } else if (kind == 1) { // potato: leafy bush, flowers and potatoes when ripe
+                const int tall[4] = {3, 6, 9, 11};
+                int top = 16 - tall[stage];
+                dot(py >= top && px > 0 && px < 15 && (dx == 0 || rnd(px / 2, py / 2, 64) < 0.6f), 45, 112, 42);
+                dot(stage == 3 && dx == 0 && py >= top && py < top + 2, 220, 215, 228);
+                dot(stage == 3 && py >= 13 && dx <= 2, 180, 140, 80);
+            } else if (kind == 2) { // tomato: vine on a stake
+                const int tall[4] = {4, 8, 12, 14};
+                int top = 16 - tall[stage];
+                dot(py >= top && px > 2 && px < 13 && (px + py * 2) % 5 < 2, 55, 135, 45);
+                dot((px == 7 || px == 8) && py >= top, 125, 88, 52);
+                const int fx[4] = {2, 10, 9, 3}, fy[4] = {7, 5, 11, 12};
+                for (int i = 0; i < 4 && stage >= 2; i++)
+                    dot(px >= fx[i] && px < fx[i] + 3 && py >= fy[i] && py < fy[i] + 3,
+                        stage == 3 ? 208 : 130, stage == 3 ? 38 : 180, stage == 3 ? 28 : 60);
+            } else { // cabbage: a round head that swells
+                const int size[4] = {3, 5, 6, 7};
+                float r = size[stage], ex = (px - 7.5f) / r, ey = (py - (16 - r * 0.8f)) / (r * 0.8f);
+                float d = ex * ex + ey * ey;
+                dot(d <= 1.1f, 70, 138, 58);
+                dot(d <= 0.6f, 130, 188, 88);
+                dot(d <= 0.6f && (px == 7 || px - py == -3 || px + py == 18), 176, 214, 132);
+            }
+        }
+        if (tile == 48) { // seagrass blades
+            bool blade = (px % 4 == 1 && py > 2 + px / 2) || (px % 4 == 2 && py > 7 && py % 3 == 0);
+            alpha = blade ? 255 : 0;
+            int n = (int)(rnd(x, y, 67) * 30);
+            c[0] = 40 + n; c[1] = 135 + n; c[2] = 60 + n / 2;
+        }
+        if (tile == 55) { // tall grass blades
+            const int tall[16] = {0, 9, 12, 7, 0, 14, 10, 15, 8, 0, 13, 11, 16, 6, 10, 0};
+            alpha = py >= 16 - tall[px] ? 255 : 0;
+            int n = (int)(rnd(x, y, 71) * 20) + (15 - py) * 4; // lighter tips
+            c[0] = 55 + n; c[1] = 135 + n; c[2] = 40 + n / 2;
+        }
+        if (tile == 5 && tropical) { // jungle leaves
+            const int pal[4][3] = {{45, 105, 30}, {70, 140, 38}, {100, 170, 46}, {140, 196, 60}};
+            int t = (int)(rnd((px + py / 2 % 2) / 2, py / 2, 41) * 3.99f);
+            for (int k = 0; k < 3; k++) c[k] = pal[t][k];
+        }
+        if (tile == 8) { // sand
+            int n = (int)(rnd(x, y, 17) * 22);
+            c[0] = 208 + n; c[1] = 192 + n; c[2] = 138 + n;
+        }
+        if (tile == 9) { // glass: frame and glint, the rest see-through
+            bool frame = px == 0 || py == 0 || px == 15 || py == 15;
+            bool glint = px + py == 7 || px + py == 9;
+            alpha = frame || glint ? 255 : 0;
+            c[0] = 205; c[1] = 232; c[2] = 242;
+        }
+        if (tile == 10 || tile == 11) { // flowers on a see-through background
+            int dx = px - 8, dy = py - 5, d = dx * dx + dy * dy;
+            bool petal = d <= 10, middle = d <= 2;
+            bool stem = (px == 8 && py > 7) || (py == 11 && px > 8 && px < 12) || (py == 13 && px > 4 && px < 8);
+            alpha = petal || stem ? 255 : 0;
+            if (stem && !petal) { c[0] = 50; c[1] = 130; c[2] = 40; }
+            else if (tile == 10) { c[0] = middle ? 90 : 220; c[1] = middle ? 20 : 40; c[2] = middle ? 25 : 50; }
+            else { c[0] = middle ? 215 : 250; c[1] = middle ? 130 : 220; c[2] = middle ? 20 : 50; }
+        }
+        if (tile == 12) { // torch: stick with a flame
+            bool stick = px >= 7 && px <= 8 && py >= 7, flame = px >= 6 && px <= 9 && py >= 3 && py < 7;
+            alpha = stick || flame ? 255 : 0;
+            c[0] = flame ? 255 : 120; c[1] = flame ? (py < 5 ? 220 : 150) : 85; c[2] = flame ? 60 : 45;
+        }
+        if (tile == 13) { // water
+            int n = (int)(rnd(x / 3, y, 19) * 30);
+            c[0] = 40 + n / 2; c[1] = 100 + n; c[2] = 215 + n; alpha = 165;
+        }
+        if (tile == 13 && fancyWater) {
+            u32 w = lagoonPixel(px, py, 0);
+            c[0] = w >> 24; c[1] = (w >> 16) & 255; c[2] = (w >> 8) & 255; alpha = w & 255;
+        }
+        if (has[tile]) {
+            for (int k = 0; k < 3; k++) c[k] = mod[tile][(py * 16 + px) * 3 + k];
+            alpha = 255;
+        }
+        if (tile == 14 || tile == 15) { // pink and white cloth
+            int n = (int)(rnd(x, y, 23) * 14) + ((px + py) % 2) * 6;
+            if (tile == 14) { c[0] = 222 + n; c[1] = 132 + n; c[2] = 148 + n; }
+            else c[0] = c[1] = c[2] = 225 + n;
+            alpha = 255;
+        }
+        if (tile >= 49 && tile <= 54) { // the pink set
+            auto paint = [&](int r, int g, int b) { c[0] = r; c[1] = g; c[2] = b; };
+            int n = (int)(rnd(x, y, 91) * 14) - 7;
+            bool seam = py % 5 == 4 || (px == (py / 5 * 7 + 3) % 16);
+            alpha = 255;
+            if (tile == 49 || tile == 54) { // pink boards
+                if (seam) paint(196, 112, 142); else paint(236 + n, 164 + n, 186 + n);
+                if (tile == 54) { // door top: round window with a cross bar
+                    int d = (2 * px - 15) * (2 * px - 15) + (2 * py - 15) * (2 * py - 15);
+                    if (d < 100) paint(190, 226, 245);
+                    if (d >= 100 && d < 170) paint(255, 240, 244);
+                    if (d < 100 && (px == 8 || py == 8)) paint(255, 240, 244);
+                }
+            } else if (tile == 50) { // bark
+                int k = (px % 4 == 0 ? -22 : 0) + n;
+                paint(98 + k, 56 + k, 72 + k);
+            } else if (tile == 51) { // cut end with rings
+                int ring = abs(2 * px - 15) > abs(2 * py - 15) ? abs(2 * px - 15) : abs(2 * py - 15);
+                if (ring > 12) paint(98 + n, 56 + n, 72 + n);
+                else if (ring % 4 == 1) paint(206, 122, 148);
+                else paint(244 + n, 180 + n, 198 + n);
+            } else if (tile == 52) { // blossom leaves
+                float shade = rnd(px / 2, py / 2, 57);
+                if (shade < 0.3f) paint(206, 100, 146); else if (shade < 0.8f) paint(238 + n, 146 + n, 186 + n); else paint(252, 190, 214);
+                int fx = px % 8 - 3, fy = (py + px / 8 * 4) % 8 - 3;
+                if (abs(fx) + abs(fy) == 1) paint(255, 232, 240);
+                if (!fx && !fy) paint(255, 214, 90);
+            } else { // bloom: three little flowers on stems
+                alpha = 0;
+                const int at[3][2] = {{4, 6}, {11, 3}, {9, 10}};
+                for (auto &f : at) {
+                    int dx = px - f[0], dy = py - f[1];
+                    if (!dx && dy > 0) { paint(80, 150, 70); alpha = 255; }
+                    if (dx * dx + dy * dy <= 4) { paint(248, 160, 196); alpha = 255; }
+                    if (!dx && !dy) paint(255, 224, 100);
+                }
+            }
+        }
+        int m = 0; // the GPU stores pixels in 8x8 Z-order blocks
+        for (int b = 0; b < 3; b++) m |= ((x >> b) & 1) << (2 * b) | ((y >> b) & 1) << (2 * b + 1);
+        out[((y / 8) * 8 + x / 8) * 64 + m] = (u32)c[0] << 24 | c[1] << 16 | c[2] << 8 | alpha;
+    }
+    C3D_TexFlush(tex);
+}
+const int MAXV = 30000 * 6;
+
+static float waterSky[3] = {80, 135, 210}; // the sky color the water reflects
+// detailed clouds: one big picture made at the start, wrapped around a dome over your head
+const int CLOUD = 512, DOME_A = 32, DOME_E = 14;
+// how much cloud (0 to 255) and how sunlit it is, for every pixel. The picture repeats
+static void cloudPixels(u8 *cover, u8 *light) {
+    float *n = (float *)calloc(CLOUD * CLOUD, sizeof(float)); // 1 MB, given back below
+    if (!n) { memset(cover, 0, CLOUD * CLOUD); memset(light, 0, CLOUD * CLOUD); return; }
+    float *sum = n;
+    auto spot = [](int x, int y, int s) {
+        unsigned h = (unsigned)x * 374761393u + (unsigned)y * 668265263u + (unsigned)s * 2246822519u;
+        h = (h ^ (h >> 13)) * 1274126177u;
+        return ((h ^ (h >> 16)) & 255) / 255.0f;
+    };
+    float amp = 0.5f;
+    for (int size = 128; size >= 2; size /= 2, amp *= 0.54f) { // big shapes first, then finer fluff
+        int cells = CLOUD / size;
+        for (int y = 0; y < CLOUD; y++)
+            for (int x = 0; x < CLOUD; x++) {
+                int gx = x / size, gy = y / size;
+                float fx = (x % size) / (float)size, fy = (y % size) / (float)size;
+                fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+                float a = spot(gx, gy, size), b = spot((gx + 1) % cells, gy, size);
+                float c = spot(gx, (gy + 1) % cells, size), d = spot((gx + 1) % cells, (gy + 1) % cells, size);
+                float v = (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy;
+                if (size <= 32 && size >= 8) v = fabsf(v * 2 - 1); // rounded billows
+                n[y * CLOUD + x] += amp * v;
+            }
+    }
+    float low = 99, high = -99;
+    for (int i = 0; i < CLOUD * CLOUD; i++) { if (n[i] < low) low = n[i]; if (n[i] > high) high = n[i]; }
+    for (int i = 0; i < CLOUD * CLOUD; i++) sum[i] = (n[i] - low) / (high - low);
+    for (int y = 0; y < CLOUD; y++)
+        for (int x = 0; x < CLOUD; x++) {
+            int i = y * CLOUD + x;
+            float v = sum[i], d = (v - 0.43f) / 0.22f;
+            d = d < 0 ? 0 : d > 1 ? 1 : d;
+            d = d * d * (3 - 2 * d);
+            // compare with the pixels toward the sun: thinner that way means a lit edge
+            float near = sum[y * CLOUD + (x + 4) % CLOUD], wide = sum[((y + 6) % CLOUD) * CLOUD + (x + 14) % CLOUD];
+            float l = 0.72f + (v - near) * 3.0f + (v - wide) * 1.6f - (v - 0.55f) * 0.9f;
+            l = l < 0 ? 0 : l > 1 ? 1 : l;
+            cover[i] = (u8)(d * 245);
+            light[i] = (u8)(l * 255);
+        }
+    free(n);
+}
+// the dome, seen from the middle. u v look up into a flat layer of clouds, so far ones get small
+static int cloudMesh(Vtx *v, const float *eye, float sec, const u8 *shade) {
+    int count = 0;
+    for (int e = 0; e < DOME_E; e++)
+        for (int a = 0; a < DOME_A; a++) {
+            const int corner[6][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}};
+            for (int q = 0; q < 6; q++) {
+                float up = powf((e + corner[q][1]) / (float)DOME_E, 1.5f) * 1.5708f;
+                float round = (a + corner[q][0]) * 6.2831853f / DOME_A;
+                float dx = cosf(up) * cosf(round), dy = sinf(up), dz = cosf(up) * sinf(round);
+                v[count++] = {eye[0] + dx * 50, eye[1] + dy * 50, eye[2] + dz * 50,
+                              dx / (dy + 0.14f) * 0.2f - sec, dz / (dy + 0.14f) * 0.2f, shade[0], shade[1], shade[2], 0};
+            }
+        }
+    return count;
+}
+// colors of the sunlit and shaded sides for this time of day
+static void cloudColors(float day, float dusk, float gloom, u8 *lit, u8 *shade) {
+    const float l[3][3] = {{78, 84, 112}, {255, 246, 224}, {255, 168, 82}}; // night, day, sunset
+    const float d[3][3] = {{26, 28, 46}, {128, 144, 170}, {54, 48, 70}};
+    for (int i = 0; i < 3; i++) {
+        float a = l[0][i] + (l[1][i] - l[0][i]) * day, b = d[0][i] + (d[1][i] - d[0][i]) * day;
+        a += (l[2][i] - a) * dusk; b += (d[2][i] - b) * dusk;
+        a += (b - a) * gloom * 0.8f;
+        lit[i] = (u8)a; shade[i] = (u8)b;
+    }
+}
+// draws the clouds behind everything. Call with the world's shader and camera already set
+static void drawClouds(const float *eye, float sec, float day, float dusk, float gloom) {
+    static C3D_Tex tex;
+    static Vtx *v = nullptr;
+    static bool ready = false;
+    if (!v) {
+        v = (Vtx *)linearAlloc(DOME_A * DOME_E * 6 * sizeof(Vtx));
+        u8 *both = (u8 *)malloc(CLOUD * CLOUD * 2);
+        ready = v && both && C3D_TexInit(&tex, CLOUD, CLOUD, GPU_LA8);
+        if (ready) {
+            cloudPixels(both, both + CLOUD * CLOUD);
+            u16 *out = (u16 *)tex.data;
+            for (int y = 0; y < CLOUD; y++)
+                for (int x = 0; x < CLOUD; x++) {
+                    int m = 0; // the GPU stores pixels in 8x8 Z-order blocks
+                    for (int b = 0; b < 3; b++) m |= ((x >> b) & 1) << (2 * b) | ((y >> b) & 1) << (2 * b + 1);
+                    out[((y / 8) * (CLOUD / 8) + x / 8) * 64 + m] = both[CLOUD * CLOUD + y * CLOUD + x] << 8 | both[y * CLOUD + x];
+                }
+            C3D_TexFlush(&tex);
+            C3D_TexSetFilter(&tex, GPU_LINEAR, GPU_LINEAR);
+            C3D_TexSetWrap(&tex, GPU_REPEAT, GPU_REPEAT);
+        }
+        free(both);
+    }
+    if (!ready) return;
+    u8 lit[3], shade[3];
+    cloudColors(day, dusk, gloom, lit, shade);
+    int count = cloudMesh(v, eye, sec, shade);
+    GSPGPU_FlushDataCache(v, count * sizeof(Vtx));
+    C3D_BufInfo *buffers = C3D_GetBufInfo();
+    BufInfo_Init(buffers);
+    BufInfo_Add(buffers, v, sizeof(Vtx), 3, 0x210);
+    C3D_TexBind(0, &tex);
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env); // the picture mixes the shaded color into the sunlit one
+    C3D_TexEnvSrc(env, C3D_RGB, GPU_CONSTANT, GPU_PRIMARY_COLOR, GPU_TEXTURE0);
+    C3D_TexEnvFunc(env, C3D_RGB, GPU_INTERPOLATE);
+    C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, GPU_CONSTANT, GPU_CONSTANT);
+    C3D_TexEnvFunc(env, C3D_Alpha, GPU_MODULATE);
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    const int ring = DOME_A * 6;
+    for (int e = 0; e < DOME_E; e++) { // fade into the haze near the horizon
+        float fade = (e - 0.5f) / 5;
+        fade = fade < 0 ? 0 : fade > 1 ? 1 : fade;
+        if (!fade) continue;
+        C3D_TexEnvColor(env, C2D_Color32(lit[0], lit[1], lit[2], (int)(255 * fade)));
+        C3D_DrawArrays(GPU_TRIANGLES, e * ring, ring);
+    }
+}
+// what one point of the water looks like from your eye: reflected trees, land and sky
+static void waterColor(int cx, int cz, const float *eye, float time, u8 *out) {
+    float wave = sinf(cx * 1.1f + cz * 0.5f + time * 1.4f) + sinf(cz * 1.7f - cx * 0.4f - time * 1.8f);
+    float dx = cx - eye[0], dy = 7 - eye[1], dz = cz - eye[2];
+    float len = sqrtf(dx * dx + dy * dy + dz * dz) + 0.001f;
+    dx /= len; dy /= len; dz /= len;
+    float up = fabsf(dy) + 0.01f * wave; // the bounced ray, wobbled by the waves
+    float rx = dx + 0.025f * wave, rz = dz - 0.02f * wave;
+    float r = waterSky[0], g = waterSky[1], b = waterSky[2]; // sky
+    bool hit = false;
+    float x = cx, y = 7.05f, z = cz;
+    for (int i = 0; i < 28 && !hit && y < H; i++) {
+        x += rx * 0.75f; y += up * 0.75f; z += rz * 0.75f;
+        if (x < 0 || z < 0 || x >= W || z >= D) break; // past the world's edge is sky
+        int t = get((int)floorf(x), (int)floorf(y), (int)floorf(z));
+        if (t && isCube(t)) {
+            hit = true;
+            if (t == LEAF || t == LEAFP || t == GRASS) { r = 45; g = 100; b = 95; }
+            else if (t == SAND) { r = 120; g = 165; b = 160; }
+            else { r = 65; g = 100; b = 120; }
+        }
+    }
+    int deep = 0; // water blocks under the 4 cells that meet here (0 to 16)
+    for (int ox = -1; ox <= 0; ox++)
+        for (int oz = -1; oz <= 0; oz++)
+            for (int k = 6; k > 2 && isWet(get(cx + ox, k, cz + oz)); k--) deep++;
+    float d = (deep - 4) / 12.0f;
+    d = d < 0 ? 0 : d > 1 ? 1 : d;
+    // looking down you see into the water, looking far you see the reflection
+    float flat = 1 - (up > 1 ? 1 : up);
+    float mirror = 0.3f + 0.65f * flat * flat;
+    float body[3] = {55 - 35 * d, 125 - 65 * d, 120 - 50 * d}, sky[3] = {r, g, b};
+    // the sun sparkling on the waves
+    float sun = hit ? 0 : (rx * 0.55f + up * 0.6f + rz * 0.58f - 0.9f) * 12;
+    sun = sun < 0 ? 0 : sun > 1 ? 1 : sun;
+    if (wave < 0.3f) sun *= 0.3f;
+    for (int i = 0; i < 3; i++) {
+        float c = (body[i] * (1 - mirror) + sky[i] * mirror) * 1.2f; // the texture darkens a little
+        c += (255 - c) * sun + wave * 11; // light crests, darker dips
+        out[i] = (u8)(c < 0 ? 0 : c > 255 ? 255 : c);
+    }
+}
+static void waveWater(Vtx *v, int from, int to, float time, const float *eye) {
+    static u8 color[W + 1][D + 1][3];
+    static unsigned done[W + 1][D + 1], pass = 0;
+    pass++; // each corner is worked out once a frame, then shared
+    for (int i = from; i < to; i++) {
+        if (v[i].y < 6.5f || v[i].y > 7.01f) continue; // only the lake surface
+        float x = v[i].x, z = v[i].z;
+        int cx = (int)(x + 0.5f), cz = (int)(z + 0.5f);
+        if (cx < 0 || cx > W || cz < 0 || cz > D) continue;
+        if (done[cx][cz] != pass) {
+            done[cx][cz] = pass;
+            waterColor(cx, cz, eye, time, color[cx][cz]);
+        }
+        v[i].y = 6.86f + 0.07f * (sinf(x * 1.1f + z * 0.5f + time * 1.4f) + sinf(z * 1.7f - x * 0.4f - time * 1.8f));
+        v[i].r = color[cx][cz][0];
+        v[i].g = color[cx][cz][1];
+        v[i].b = color[cx][cz][2];
+    }
+}
+
+// waving plants: mesh() notes the corners that move, swayPlants() moves them every few frames
+static bool windOn = true; // Chat: /wind on or off
+static int safeLevel = 0;  // goes up each time a world freezes while starting, and skips more drawing
+const int MAXSWAY = 40000;
+static struct Sway { int i; float x, y, z, amp; } sway[MAXSWAY];
+static int swayCount = 0;
+static void addSway(int i, const Vtx &v, float amp) {
+    if (swayCount < MAXSWAY) sway[swayCount++] = {i, v.x, v.y, v.z, amp};
+}
+static void swayPlants(Vtx *v, float time, float gust, const float *eye) {
+    static float wave[256];
+    static bool ready = false;
+    if (!ready) {
+        for (int i = 0; i < 256; i++) wave[i] = sinf(i * 6.2831853f / 256);
+        ready = true;
+    }
+    auto turn = [&](float a) { return wave[(int)(a * 40.74f) & 255]; }; // quick sine
+    for (int k = 0; k < swayCount; k++) {
+        const Sway &s = sway[k];
+        if (fabsf(s.x - eye[0]) > 18 || fabsf(s.z - eye[2]) > 18) continue; // too far to notice
+        // the same spot always moves the same way, so leaf blocks stay joined
+        float a = s.amp * gust;
+        v[s.i].x = s.x + a * turn(time * 2.0f + s.x * 0.9f + s.z * 0.7f + s.y * 0.5f + 100);
+        v[s.i].z = s.z + a * turn(time * 1.6f + s.z * 0.8f - s.x * 0.6f + 100);
+    }
+}
+
+// Only faces that touch air. Sides are shaded darker than the top.
+// from/to limit it to a few cells (used for the thing in your hand)
+static int mesh(Vtx *v, int &solid, const int *from = nullptr, const int *to = nullptr, int max = MAXV) {
+    int n = 0, torches = 0, at[64][3];
+    if (!from) swayCount = 0;
+    for (int x = 0; x < W; x++)
+    for (int y = 0; y < H; y++)
+    for (int z = 0; z < D; z++)
+        if ((map[x][y][z] == TORCH || map[x][y][z] == LANTERN || map[x][y][z] == CANDLE) && !off[x][y][z] && torches < 64) { at[torches][0] = x; at[torches][1] = y; at[torches][2] = z; torches++; }
+    auto glow = [&](int x, int y, int z) -> u8 { // torchlight reaching a cell
+        float best = 0;
+        for (int i = 0; i < torches; i++) {
+            float dx = x - at[i][0], dy = y - at[i][1], dz = z - at[i][2];
+            bool lamp = map[at[i][0]][at[i][1]][at[i][2]] == LANTERN; // lanterns reach further
+            float g = 1 - sqrtf(dx * dx + dy * dy + dz * dz) / (lamp ? 9 : 7);
+            if (lamp) g = g * 1.25f > 1 ? 1 : g * 1.25f;
+            if (g > best) best = g;
+        }
+        return (u8)(best * 255);
+    };
+    for (int pass = 0; pass < 2; pass++) {
+    if (pass == 1) solid = n;
+    for (int x = from ? from[0] : 0; x < (to ? to[0] : W); x++)
+    for (int y = from ? from[1] : 0; y < (to ? to[1] : H); y++)
+    for (int z = from ? from[2] : 0; z < (to ? to[2] : D); z++) {
+        int t = map[x][y][z];
+        if (!t || (t == WATER) != (pass == 1)) continue;
+        // seagrass is drawn with the solid blocks, so the water is painted over it
+        if ((t >= BED || t == TORCH) && !isCube(t) && !isCrop(t) && t != SEAGRASS && t != BLOOM) { // furniture made of small boxes
+            u8 lit = glow(x, y, z);
+            auto box = [&](float x0, float y0, float z0, float x1, float y1, float z1, int tile) {
+                const float lo[3] = {x0, y0, z0}, hi[3] = {x1, y1, z1};
+                const int uv[6][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}};
+                for (int f = 0; f < 6; f++) {
+                    int axis = f / 2, a1 = (axis + 1) % 3, a2 = (axis + 2) % 3;
+                    u8 light = axis == 1 ? (f & 1 ? 255 : 140) : axis == 0 ? 205 : 175;
+                    if (n + 6 > max) return;
+                    for (int q = 0; q < 6; q++) {
+                        float pt[3] = {(float)x, (float)y, (float)z};
+                        pt[axis] += (f & 1) ? hi[axis] : lo[axis];
+                        pt[a1] += uv[q][0] ? hi[a1] : lo[a1];
+                        pt[a2] += uv[q][1] ? hi[a2] : lo[a2];
+                        v[n++] = {pt[0], pt[1], pt[2], (tile % 4 * 16 + 0.01f + uv[q][0] * 15.98f) / 64,
+                                  1 - (tile / 4 * 16 + 0.01f + uv[q][1] * 15.98f) / 256, light, light, light, lit};
+                    }
+                }
+            };
+            int dir = facing(x, y, z);
+            bool on = !off[x][y][z];
+            auto part = [&](float x0, float y0, float z0, float x1, float y1, float z1, int tile) {
+                if (dir == 0) box(x0, y0, z0, x1, y1, z1, tile);
+                else if (dir == 1) box(z0, y0, x0, z1, y1, x1, tile);
+                else if (dir == 2) box(1 - x1, y0, 1 - z1, 1 - x0, y1, 1 - z0, tile);
+                else box(1 - z1, y0, x0, 1 - z0, y1, x1, tile);
+            };
+            // tiles: 0 green, 3 dark metal, 4 bark, 5 blossom, 7 planks, 8 pale, 13 blue, 14 pink, 15 white
+            if (t == TORCH) { // wooden stick with a glowing flame
+                box(0.43f, 0, 0.43f, 0.57f, 0.55f, 0.57f, 4);
+                box(0.4f, 0.55f, 0.4f, 0.6f, 0.72f, 0.6f, 19);
+                box(0.45f, 0.72f, 0.45f, 0.55f, 0.82f, 0.55f, 19);
+            } else if (isDoor(t)) { // off = 1 means open
+                bool upper = isDoor(get(x, y - 1, z)), alongX = solidAt(x - 1, y, z) || solidAt(x + 1, y, z);
+                auto leaf = [&](float a0, float y0, float b0, float a1, float y1, float b1, int tile) {
+                    if (alongX == on) box(a0, y0, b0, a1, y1, b1, tile); // open doors swing a quarter turn
+                    else box(b0, y0, a0, b1, y1, a1, tile);
+                };
+                leaf(0, 0, 0.02f, 1, 1, 0.16f, t == DOORP ? (upper ? 54 : 49) : 7);
+                if (!upper) leaf(0.76f, 0.82f, 0, 0.88f, 0.94f, 0.19f, 3);  // knob
+                else if (t == DOOR) leaf(0.25f, 0.3f, 0, 0.75f, 0.75f, 0.18f, 15);         // little window
+            } else if (t == FENCEP) { // post with two rails that reach the next fence
+                box(0.38f, 0, 0.38f, 0.62f, 1, 0.62f, 49);
+                bool west = get(x - 1, y, z) == FENCEP, east = get(x + 1, y, z) == FENCEP,
+                     back = get(x, y, z - 1) == FENCEP, front = get(x, y, z + 1) == FENCEP;
+                for (float ry : {0.35f, 0.7f}) {
+                    if (west) box(0, ry, 0.45f, 0.38f, ry + 0.14f, 0.55f, 49);
+                    if (east) box(0.62f, ry, 0.45f, 1, ry + 0.14f, 0.55f, 49);
+                    if (back) box(0.45f, ry, 0, 0.55f, ry + 0.14f, 0.38f, 49);
+                    if (front) box(0.45f, ry, 0.62f, 0.55f, ry + 0.14f, 1, 49);
+                }
+            } else if (t == CHEST) {
+                part(0.08f, 0, 0.12f, 0.92f, 0.45f, 0.88f, 7);
+                part(0.06f, 0.45f, 0.1f, 0.94f, 0.66f, 0.9f, 4);            // lid
+                part(0.43f, 0.32f, 0.88f, 0.57f, 0.54f, 0.93f, 3);          // latch
+            } else if (t == BED) {
+                part(0, 0, 0, 1, 0.25f, 1, 7);
+                part(0, 0.25f, 0, 1, 0.9f, 0.1f, 7);              // headboard
+                part(0.03f, 0.25f, 0.1f, 0.97f, 0.5f, 0.97f, 15); // mattress
+                part(0.02f, 0.5f, 0.42f, 0.98f, 0.55f, 0.98f, 14);// blanket
+                part(0.1f, 0.5f, 0.13f, 0.9f, 0.64f, 0.38f, 14);  // pillow
+            } else if (t == RUG) {
+                box(0, 0, 0, 1, 0.06f, 1, 14);
+            } else if (t == TABLE || t == CHAIR) { // four legs and a top
+                float h = t == TABLE ? 0.88f : 0.4f;
+                for (int i = 0; i < 4; i++) {
+                    float lx = i % 2 ? 0.75f : 0.13f, lz = i / 2 ? 0.75f : 0.13f;
+                    box(lx, 0, lz, lx + 0.12f, h, lz + 0.12f, 7);
+                }
+                float e = t == TABLE ? 0 : 0.1f;
+                box(e, h, e, 1 - e, h + 0.12f, 1 - e, 7);
+                if (t == CHAIR) part(0.1f, 0.52f, 0.1f, 0.9f, 1, 0.22f, 7);
+            } else if (t == STOOL) { // pink cushion
+                for (int i = 0; i < 4; i++) {
+                    float lx = i % 2 ? 0.72f : 0.16f, lz = i / 2 ? 0.72f : 0.16f;
+                    box(lx, 0, lz, lx + 0.12f, 0.38f, lz + 0.12f, 4);
+                }
+                box(0.12f, 0.38f, 0.12f, 0.88f, 0.46f, 0.88f, 7);
+                box(0.15f, 0.46f, 0.15f, 0.85f, 0.6f, 0.85f, 14);
+            } else if (t == DRESSER) {
+                part(0, 0, 0, 1, 0.9f, 0.9f, 7);
+                part(0, 0.9f, 0, 1, 1, 1, 4);
+                for (int i = 0; i < 2; i++) { // drawers and knobs
+                    float dy = 0.08f + i * 0.41f;
+                    part(0.08f, dy, 0.9f, 0.92f, dy + 0.34f, 0.93f, 4);
+                    part(0.11f, dy + 0.03f, 0.93f, 0.89f, dy + 0.31f, 0.95f, 7);
+                    part(0.44f, dy + 0.13f, 0.95f, 0.56f, dy + 0.21f, 1, 3);
+                }
+            } else if (t == SHELF) { // bookshelf
+                part(0, 0, 0, 0.08f, 1, 0.45f, 4);
+                part(0.92f, 0, 0, 1, 1, 0.45f, 4);
+                const int cover[5] = {14, 13, 15, 0, 5};
+                for (int level = 0; level < 2; level++) {
+                    float base = level * 0.5f;
+                    part(0.08f, base, 0, 0.92f, base + 0.08f, 0.45f, 7);
+                    for (int i = 0; i < 5; i++) {
+                        float bx = 0.1f + i * 0.16f, tall = 0.26f + (i + level) % 3 * 0.05f;
+                        part(bx, base + 0.08f, 0.05f, bx + 0.13f, base + 0.08f + tall, 0.35f, cover[(i + level * 2) % 5]);
+                    }
+                }
+            } else if (t == POT) { // white pot with blossoms
+                box(0.3f, 0, 0.3f, 0.7f, 0.35f, 0.7f, 15);
+                box(0.24f, 0.35f, 0.24f, 0.76f, 0.65f, 0.76f, 0);
+                box(0.18f, 0.5f, 0.4f, 0.38f, 0.72f, 0.6f, 5);
+                box(0.55f, 0.6f, 0.2f, 0.78f, 0.82f, 0.44f, 5);
+                box(0.42f, 0.65f, 0.52f, 0.66f, 0.9f, 0.76f, 5);
+            } else if (t == PAINTING) { // framed picture of a blossom hill
+                part(0.08f, 0.15f, 0, 0.92f, 0.85f, 0.05f, 4);
+                part(0.16f, 0.23f, 0.05f, 0.84f, 0.77f, 0.07f, 8);
+                part(0.16f, 0.45f, 0.07f, 0.84f, 0.77f, 0.08f, 13);
+                part(0.16f, 0.23f, 0.07f, 0.84f, 0.45f, 0.09f, 0);
+                part(0.55f, 0.38f, 0.09f, 0.75f, 0.62f, 0.1f, 5);
+            } else if (t == CANDLE) {
+                box(0.34f, 0, 0.34f, 0.66f, 0.05f, 0.66f, 3);
+                box(0.42f, 0.05f, 0.42f, 0.58f, 0.38f, 0.58f, 15);
+                if (on) {
+                    lit = 255;
+                    box(0.46f, 0.38f, 0.46f, 0.54f, 0.52f, 0.54f, 8); // flame
+                }
+            } else if (t == LANTERN) { // sits on the floor, or hangs from a ceiling
+                bool floor = solidAt(x, y - 1, z) || isTop(get(x, y - 1, z));
+                float base = floor ? 0 : 0.14f;
+                if (on) lit = 110; // frame catches a little of its own light
+                box(0.2f, base, 0.2f, 0.8f, base + 0.09f, 0.8f, 20);
+                for (int i = 0; i < 4; i++) {
+                    float lx = i % 2 ? 0.72f : 0.22f, lz = i / 2 ? 0.72f : 0.22f;
+                    box(lx, base + 0.09f, lz, lx + 0.06f, base + 0.55f, lz + 0.06f, 20);
+                }
+                box(0.18f, base + 0.55f, 0.18f, 0.82f, base + 0.63f, 0.82f, 20); // roof, two steps
+                box(0.3f, base + 0.63f, 0.3f, 0.7f, base + 0.71f, 0.7f, 20);
+                if (!floor) { // chain links
+                    box(0.45f, base + 0.71f, 0.48f, 0.55f, 0.94f, 0.52f, 20);
+                    box(0.48f, 0.9f, 0.45f, 0.52f, 1, 0.55f, 20);
+                }
+                if (on) lit = 255;
+                box(0.25f, base + 0.09f, 0.25f, 0.75f, base + 0.55f, 0.75f, on ? 19 : 3); // glass
+            } else if (t >= SOFA) {
+                // tiles: 3 steel, 20 black, 21 lilac grey, 22 blue, 23 white, 24 terracotta, 25 honey wood, 26 mahogany
+                auto legs = [&](float lo, float hi, float h, float w, int tile) {
+                    for (int i = 0; i < 4; i++) {
+                        float lx = i % 2 ? hi - w : lo, lz = i / 2 ? hi - w : lo;
+                        part(lx, 0, lz, lx + w, h, lz + w, tile);
+                    }
+                };
+                auto glint = [&](float gx, float gy, float z) { // two little reflections on dark glass
+                    part(gx, gy, z, gx + 0.05f, gy + 0.05f, z + 0.005f, 23);
+                    part(gx + 0.06f, gy + 0.06f, z, gx + 0.09f, gy + 0.09f, z + 0.005f, 23);
+                };
+                if (t == SOFA) { // lilac grey sofa, side by side ones join up
+                    int ex = dir == 0 ? 1 : dir == 2 ? -1 : 0, ez = dir % 2;
+                    bool armL = get(x - ex, y, z - ez) != SOFA, armR = get(x + ex, y, z + ez) != SOFA;
+                    float l = armL ? 0.17f : 0, r = armR ? 0.83f : 1;
+                    legs(0.04f, 0.96f, 0.1f, 0.08f, 26);
+                    part(0, 0.1f, 0, 1, 0.3f, 0.9f, 21);                       // base
+                    part(l + 0.015f, 0.3f, 0.22f, r - 0.015f, 0.46f, 0.95f, 21); // seat cushion
+                    part(0, 0.3f, 0, 1, 0.5f, 0.12f, 21);
+                    part(l + 0.02f, 0.47f, 0.08f, r - 0.02f, 0.92f, 0.26f, 21);  // back cushion
+                    part(l + 0.07f, 0.92f, 0.1f, r - 0.07f, 0.97f, 0.22f, 21);
+                    for (int i = 0; i < 2; i++) {
+                        if (!(i ? armR : armL)) continue;
+                        float ax = i ? 0.83f : 0;
+                        part(ax, 0.3f, 0.02f, ax + 0.17f, 0.64f, 0.93f, 21);
+                        part(ax - 0.005f, 0.64f, 0.06f, ax + 0.175f, 0.68f, 0.95f, 23);
+                    }
+                    if (armL) { // plaid pillow
+                        part(0.19f, 0.46f, 0.26f, 0.54f, 0.78f, 0.38f, 24);
+                        part(0.34f, 0.46f, 0.38f, 0.39f, 0.78f, 0.385f, 23);
+                        part(0.19f, 0.6f, 0.38f, 0.54f, 0.65f, 0.386f, 23);
+                    }
+                    if (armR) { // blue pillow and a folded throw over the arm
+                        part(0.54f, 0.46f, 0.27f, 0.8f, 0.72f, 0.37f, 22);
+                        part(0.64f, 0.56f, 0.37f, 0.7f, 0.62f, 0.38f, 23);
+                        part(0.82f, 0.68f, 0.3f, 1.01f, 0.72f, 0.72f, 24);
+                        part(1.0f, 0.36f, 0.3f, 1.02f, 0.72f, 0.72f, 24);
+                        for (int i = 0; i < 2; i++) part(0.82f, 0.721f, 0.36f + i * 0.22f, 1.022f, 0.726f, 0.42f + i * 0.22f, 23);
+                    }
+                    for (int i = 0; i < 3; i++) part(l + 0.1f + i * (r - l - 0.24f) / 2, 0.8f, 0.26f, l + 0.14f + i * (r - l - 0.24f) / 2, 0.84f, 0.275f, 3); // buttons
+                } else if (t == ARMCHAIR) { // wooden frame with blue cushions
+                    for (int i = 0; i < 2; i++) {
+                        float ax = i ? 0.84f : 0.06f;
+                        part(ax, 0, 0.08f, ax + 0.1f, 0.6f, 0.18f, 26);
+                        part(ax, 0, 0.82f, ax + 0.1f, 0.6f, 0.92f, 26);
+                        part(ax - 0.02f, 0.6f, 0.06f, ax + 0.12f, 0.68f, 0.96f, 26); // armrest
+                    }
+                    part(0.16f, 0.22f, 0.1f, 0.84f, 0.3f, 0.9f, 26);
+                    part(0.16f, 0.3f, 0.2f, 0.84f, 0.48f, 0.93f, 22);
+                    part(0.14f, 0.48f, 0.06f, 0.86f, 1.02f, 0.24f, 22);
+                    part(0.2f, 1.02f, 0.08f, 0.8f, 1.07f, 0.2f, 22);
+                    part(0.28f, 0.48f, 0.24f, 0.72f, 0.78f, 0.36f, 23); // cushion with a flower
+                    part(0.45f, 0.58f, 0.36f, 0.55f, 0.68f, 0.37f, 5);
+                    part(0.48f, 0.61f, 0.37f, 0.52f, 0.65f, 0.375f, 25);
+                } else if (t == ROCKER) { // tall wooden rocking chair
+                    for (int i = 0; i < 2; i++) {
+                        float lx = i ? 0.78f : 0.14f;
+                        part(lx, 0.02f, 0.14f, lx + 0.08f, 0.08f, 0.86f, 26); // curved runner
+                        part(lx, 0.06f, 0.02f, lx + 0.08f, 0.13f, 0.16f, 26);
+                        part(lx, 0.06f, 0.84f, lx + 0.08f, 0.13f, 0.98f, 26);
+                        part(lx, 0.08f, 0.18f, lx + 0.08f, 1.34f, 0.26f, 26);
+                        part(lx, 0.08f, 0.72f, lx + 0.08f, 0.66f, 0.8f, 26);
+                        part(lx - 0.03f, 0.66f, 0.18f, lx + 0.11f, 0.73f, 0.88f, 26);
+                    }
+                    part(0.16f, 0.36f, 0.2f, 0.84f, 0.45f, 0.84f, 26);
+                    for (int i = 0; i < 4; i++) part(0.25f + i * 0.14f, 0.45f, 0.2f, 0.33f + i * 0.14f, 1.2f, 0.24f, 26); // slats
+                    part(0.14f, 1.2f, 0.17f, 0.86f, 1.34f, 0.27f, 26);
+                    part(0.2f, 0.45f, 0.24f, 0.8f, 0.55f, 0.82f, 24);  // seat pad
+                    part(0.24f, 0.9f, 0.24f, 0.76f, 1.14f, 0.29f, 23); // head cushion
+                    part(0.3f, 0.96f, 0.29f, 0.7f, 1.0f, 0.295f, 22);
+                    part(0.3f, 1.04f, 0.29f, 0.7f, 1.08f, 0.295f, 22);
+                } else if (t == TV) { // flat screen
+                    part(0.24f, 0, 0.34f, 0.76f, 0.04f, 0.62f, 20);
+                    part(0.45f, 0.04f, 0.44f, 0.55f, 0.18f, 0.48f, 20);
+                    part(0, 0.16f, 0.44f, 1, 0.82f, 0.52f, 20);
+                    part(0.05f, 0.21f, 0.52f, 0.95f, 0.77f, 0.53f, 26);
+                    part(0.06f, 0.22f, 0.53f, 0.94f, 0.76f, 0.535f, 20);
+                    glint(0.14f, 0.62f, 0.536f);
+                    if (on) {
+                        lit = 200; // a sunset on the screen
+                        part(0.07f, 0.23f, 0.535f, 0.93f, 0.44f, 0.537f, 24);
+                        part(0.07f, 0.44f, 0.535f, 0.93f, 0.75f, 0.537f, 22);
+                        part(0.56f, 0.38f, 0.537f, 0.72f, 0.56f, 0.539f, 25);
+                        part(0.07f, 0.23f, 0.539f, 0.42f, 0.36f, 0.541f, 26);
+                    }
+                } else if (t == LOWTABLE) { // white coffee table with a donut
+                    legs(0.08f, 0.92f, 0.34f, 0.08f, 25);
+                    part(0.12f, 0.12f, 0.2f, 0.88f, 0.16f, 0.8f, 25);
+                    box(0, 0.34f, 0.14f, 1, 0.44f, 0.86f, 23);
+                    box(0.38f, 0.44f, 0.38f, 0.62f, 0.48f, 0.62f, 25);
+                    box(0.38f, 0.48f, 0.38f, 0.62f, 0.52f, 0.46f, 5);
+                    box(0.38f, 0.48f, 0.54f, 0.62f, 0.52f, 0.62f, 5);
+                    box(0.38f, 0.48f, 0.46f, 0.46f, 0.52f, 0.54f, 5);
+                    box(0.54f, 0.48f, 0.46f, 0.62f, 0.52f, 0.54f, 5);
+                    box(0.12f, 0.44f, 0.24f, 0.26f, 0.64f, 0.38f, 22); // vase of flowers
+                    box(0.17f, 0.64f, 0.29f, 0.21f, 0.76f, 0.33f, 0);
+                    box(0.11f, 0.74f, 0.23f, 0.27f, 0.86f, 0.39f, 5);
+                    box(0.68f, 0.44f, 0.58f, 0.82f, 0.58f, 0.72f, 24); // mug
+                    box(0.2f, 0.16f, 0.3f, 0.6f, 0.21f, 0.6f, 22);     // books underneath
+                    box(0.24f, 0.21f, 0.33f, 0.58f, 0.26f, 0.58f, 24);
+                } else if (t == CURTAIN) { // striped drapes, tied back
+                    part(0, 0.93f, 0.04f, 1, 0.98f, 0.11f, 26);
+                    for (int i = 0; i < 2; i++) {
+                        for (int k = 0; k < 4; k++) {
+                            float sx = (i ? 0.68f : 0) + k * 0.08f;
+                            part(sx, 0.42f, 0.02f, sx + 0.08f, 0.93f, k % 2 ? 0.07f : 0.09f, k % 2 ? 23 : 24);
+                            float lx = (i ? 0.8f : 0) + k * 0.05f;
+                            part(lx, 0, 0.02f, lx + 0.05f, 0.36f, k % 2 ? 0.06f : 0.08f, k % 2 ? 23 : 24);
+                        }
+                        part(i ? 0.79f : 0, 0.36f, 0.02f, i ? 1 : 0.21f, 0.42f, 0.1f, 26);
+                    }
+                } else if (t == FRIDGE) { // tall white fridge
+                    part(0.04f, 0, 0, 0.96f, 1.72f, 0.82f, 23);
+                    part(0.04f, 1.1f, 0.82f, 0.96f, 1.125f, 0.825f, 3);
+                    part(0.12f, 1.2f, 0.82f, 0.19f, 1.6f, 0.89f, 3);
+                    part(0.12f, 0.56f, 0.82f, 0.19f, 1.02f, 0.89f, 3);
+                    part(0.1f, 0.04f, 0.82f, 0.9f, 0.1f, 0.825f, 3);
+                    part(0.56f, 1.38f, 0.82f, 0.68f, 1.52f, 0.84f, 5);  // magnets and a photo
+                    part(0.74f, 1.3f, 0.82f, 0.84f, 1.4f, 0.84f, 25);
+                    part(0.5f, 0.66f, 0.82f, 0.82f, 0.98f, 0.83f, 24);
+                    part(0.54f, 0.72f, 0.83f, 0.78f, 0.94f, 0.835f, 22);
+                    part(0.54f, 0.72f, 0.835f, 0.78f, 0.79f, 0.84f, 0);
+                    part(0.3f, 1.72f, 0.24f, 0.58f, 1.92f, 0.52f, 24);  // plant on top
+                    part(0.24f, 1.92f, 0.18f, 0.64f, 2.1f, 0.58f, 0);
+                } else if (t == STOVE) { // oven with a frying pan on top
+                    part(0, 0, 0, 1, 0.94f, 0.9f, 23);
+                    part(0, 0.94f, 0, 1, 1, 0.93f, 23);
+                    part(0.14f, 0.14f, 0.9f, 0.86f, 0.58f, 0.91f, 3);
+                    part(0.18f, 0.18f, 0.91f, 0.82f, 0.52f, 0.92f, 20);
+                    glint(0.25f, 0.38f, 0.921f);
+                    part(0.2f, 0.62f, 0.9f, 0.8f, 0.66f, 0.96f, 3);
+                    for (int i = 0; i < 4; i++) part(0.14f + i * 0.21f, 0.76f, 0.9f, 0.23f + i * 0.21f, 0.85f, 0.94f, 3);
+                    part(0.56f, 1, 0.5f, 0.9f, 1.015f, 0.84f, 20);
+                    part(0.56f, 1, 0.1f, 0.9f, 1.015f, 0.44f, 20);
+                    part(0.08f, 1, 0.22f, 0.58f, 1.05f, 0.72f, 23);  // pan
+                    part(0.08f, 1.05f, 0.22f, 0.58f, 1.16f, 0.26f, 23);
+                    part(0.08f, 1.05f, 0.68f, 0.58f, 1.16f, 0.72f, 23);
+                    part(0.08f, 1.05f, 0.26f, 0.12f, 1.16f, 0.68f, 23);
+                    part(0.54f, 1.05f, 0.26f, 0.58f, 1.16f, 0.68f, 23);
+                    part(0.58f, 1.1f, 0.44f, 0.9f, 1.15f, 0.5f, 3);
+                    part(0.2f, 1.06f, 0.32f, 0.46f, 1.072f, 0.62f, 15); // fried egg
+                    part(0.28f, 1.072f, 0.42f, 0.38f, 1.09f, 0.52f, 25);
+                    part(0.3f, 0.4f, 0.96f, 0.56f, 0.66f, 0.98f, 24);   // tea towel
+                    part(0.3f, 0.46f, 0.98f, 0.56f, 0.5f, 0.982f, 23);
+                } else if (t == SINK) { // white cabinet, wooden countertop
+                    part(0, 0, 0, 1, 0.86f, 0.88f, 23);
+                    part(0.06f, 0.08f, 0.88f, 0.49f, 0.62f, 0.9f, 23);
+                    part(0.51f, 0.08f, 0.88f, 0.94f, 0.62f, 0.9f, 23);
+                    part(0.4f, 0.42f, 0.9f, 0.45f, 0.54f, 0.93f, 3);
+                    part(0.55f, 0.42f, 0.9f, 0.6f, 0.54f, 0.93f, 3);
+                    part(0, 0.68f, 0.88f, 1, 0.86f, 0.93f, 25);       // apron
+                    part(0, 0.86f, 0, 1, 1, 0.96f, 25);
+                    part(0.16f, 1, 0.3f, 0.84f, 1.008f, 0.84f, 3);
+                    part(0.2f, 1.008f, 0.34f, 0.8f, 1.014f, 0.8f, 13);
+                    part(0.45f, 1, 0.08f, 0.55f, 1.24f, 0.16f, 23);
+                    part(0.46f, 1.18f, 0.16f, 0.54f, 1.24f, 0.4f, 23);
+                    part(0.24f, 1, 0.1f, 0.34f, 1.1f, 0.18f, 23);
+                    part(0.66f, 1, 0.1f, 0.76f, 1.1f, 0.18f, 23);
+                    part(0.04f, 1, 0.3f, 0.13f, 1.2f, 0.39f, 24);       // soap bottle
+                    part(0.86f, 1, 0.34f, 0.89f, 1.3f, 0.6f, 22);       // plates drying
+                    part(0.92f, 1, 0.34f, 0.95f, 1.28f, 0.6f, 24);
+                } else if (t == MICROWAVE) {
+                    part(0.02f, 0, 0.18f, 0.98f, 0.62f, 0.74f, 23);
+                    part(0.08f, 0.07f, 0.74f, 0.7f, 0.55f, 0.75f, 3);
+                    part(0.13f, 0.12f, 0.75f, 0.65f, 0.5f, 0.76f, 20);
+                    glint(0.2f, 0.36f, 0.761f);
+                    for (int i = 0; i < 3; i++) part(0.79f, 0.1f + i * 0.13f, 0.74f, 0.9f, 0.18f + i * 0.13f, 0.77f, 3);
+                    part(0.78f, 0.49f, 0.74f, 0.91f, 0.55f, 0.75f, 20);
+                    part(0.14f, 0.62f, 0.3f, 0.34f, 0.76f, 0.5f, 24);   // potted herb on top
+                    part(0.1f, 0.76f, 0.26f, 0.38f, 0.92f, 0.54f, 0);
+                    part(0.5f, 0.62f, 0.32f, 0.82f, 0.67f, 0.62f, 22);  // cookbooks
+                    part(0.53f, 0.67f, 0.34f, 0.8f, 0.72f, 0.6f, 5);
+                }
+            } else if (t == VINES) { // trailing leaves with little blossoms
+                for (int i = 0; i < 3; i++) {
+                    float vx = 0.12f + i * 0.3f, end = i == 1 ? 0.0f : 0.25f + i * 0.05f;
+                    part(vx + 0.05f, end, 0.08f, vx + 0.09f, 1, 0.12f, 0);
+                    for (float vy = end; vy < 0.95f; vy += 0.2f)
+                        part(vx, vy, 0.04f, vx + 0.16f, vy + 0.12f, 0.18f, 0);
+                    part(vx + 0.02f, 0.45f + i * 0.17f, 0.16f, vx + 0.13f, 0.56f + i * 0.17f, 0.22f, 5);
+                }
+            }
+            continue;
+        }
+        if ((t >= ROSE && t <= TORCH) || isCrop(t) || t == SEAGRASS || t == BLOOM) { // flowers, crops and seagrass: two crossed flat pictures
+            if (n + 12 > max) continue;
+            int stage = off[x][y][z] >= RIPE ? 3 : off[x][y][z] * 3 / RIPE;
+            int tile = t == BLOOM ? 53 : t == SEAGRASS ? 48 : !isCrop(t) ? t + 1 : t == CROP ? 27 + stage : 32 + (t - CARROT) * 4 + stage;
+            u8 lit = t == TORCH ? 255 : glow(x, y, z);
+            const int uv[6][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}};
+            for (int side = 0; side < 2; side++)
+                for (int q = 0; q < 6; q++) {
+                    float a = 0.15f + uv[q][0] * 0.7f;
+                    float tu = (tile % 4 * 16 + 0.01f + uv[q][0] * 15.98f) / 64;
+                    float tv = 1 - (tile / 4 * 16 + 0.01f + (1 - uv[q][1]) * 15.98f) / 256;
+                    v[n++] = {x + a, (float)(y + uv[q][1]), z + (side ? 1 - a : a), tu, tv, 255, 255, 255, lit};
+                    if (!from && t != TORCH && uv[q][1]) addSway(n - 1, v[n - 1], isCrop(t) ? 0.07f : 0.11f);
+                }
+            continue;
+        }
+        // tall grass tufts: only decoration, so you can walk and build through them
+        if (!from && safeLevel < 3 && t == GRASS && y + 1 < H && !map[x][y + 1][z] && rnd(x, z, 4321) < 0.22f && n + 12 <= max) {
+            u8 lit = glow(x, y + 1, z);
+            const int uv[6][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}};
+            for (int side = 0; side < 2; side++)
+                for (int q = 0; q < 6; q++) {
+                    float a = 0.08f + uv[q][0] * 0.84f;
+                    float tu = (55 % 4 * 16 + 0.01f + uv[q][0] * 15.98f) / 64;
+                    float tv = 1 - (55 / 4 * 16 + 0.01f + (1 - uv[q][1]) * 15.98f) / 256;
+                    v[n++] = {x + a, y + 1 + uv[q][1] * 0.65f, z + (side ? 1 - a : a), tu, tv, 255, 255, 255, lit};
+                    if (uv[q][1]) addSway(n - 1, v[n - 1], 0.14f);
+                }
+        }
+        for (int f = 0; f < 6; f++) {
+            int axis = f / 2, dir = f & 1, c[3] = {x, y, z};
+            c[axis] += dir ? 1 : -1;
+            int nb = get(c[0], c[1], c[2]);
+            if (isCube(nb) && (nb != GLASS || t == GLASS || t == WATER)) continue;
+            if (t == WATER && isWet(nb)) continue;
+            u8 lit = glow(c[0], c[1], c[2]);
+            int shade = axis == 1 ? (dir ? 100 : 55) : axis == 0 ? 80 : 68;
+            int a1 = (axis + 1) % 3, a2 = (axis + 2) % 3;
+            if (n + 6 > max) continue;
+            int tile = t == PLANKP ? 49 : t == LOGP ? (axis == 1 ? 51 : 50) : t == LEAFP ? 52 : t == FARMLAND ? (axis == 1 && dir ? 31 : 2) : t == GRASS ? (axis != 1 ? 1 : dir ? 0 : 2) : t == WOOD && axis == 1 ? 6 : t == PLANK ? 7 : t == SAND ? 8 : t == GLASS ? 9 : t == WATER ? 13 : t >= BIRCH ? 16 + t - BIRCH : t;
+            u8 light = t == GRASS ? 255 : shade * 255 / 100; // grass keeps its true colors
+            // shader shadows: is a block between this face and the sun? (not for the thing in your hand)
+            if (shaderPick && !from && t != WATER)
+                for (int k = 1; c[1] + k < H && c[0] + k / 2 < W; k++) { // the sun leans toward +x
+                    int above = get(c[0] + k / 2, c[1] + k, c[2]);
+                    if (isCube(above) && above != GLASS) {
+                        light = light * (60 + lit * 40 / 255) / 100; // lamps soften the shadow
+                        break;
+                    }
+                }
+            const int uv[6][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}};
+            for (int q = 0; q < 6; q++) {
+                float p[3] = {(float)x, (float)y, (float)z};
+                p[axis] += dir;
+                p[a1] += uv[q][0];
+                p[a2] += uv[q][1];
+                int across = uv[q][axis == 0 ? 1 : 0], up = uv[q][axis == 0 ? 0 : 1];
+                float tu = (tile % 4 * 16 + 0.01f + across * 15.98f) / 64;
+                float tv = 1 - (tile / 4 * 16 + 0.01f + (1 - up) * 15.98f) / 256;
+                v[n++] = {p[0], p[1], p[2], tu, tv, light, light, light, lit};
+                if (!from && (t == LEAF || t == LEAFP)) addSway(n - 1, v[n - 1], 0.045f);
+            }
+        }
+    }
+    }
+    return n;
+}
+const int HELDV = 6000;
+// builds the 3D model of one thing, centered on 0,0,0, by putting it in an empty spot for a moment
+static int heldMesh(Vtx *v, int t) {
+    const int x = 2, y = H - 4, z = 2;
+    unsigned char oldMap[3][4][3], oldOff[3][4][3];
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 4; j++)
+            for (int k = 0; k < 3; k++) {
+                oldMap[i][j][k] = map[x - 1 + i][y - 1 + j][z - 1 + k];
+                oldOff[i][j][k] = off[x - 1 + i][y - 1 + j][z - 1 + k];
+                map[x - 1 + i][y - 1 + j][z - 1 + k] = AIR;
+                off[x - 1 + i][y - 1 + j][z - 1 + k] = 0;
+            }
+    int tall = isDoor(t) ? 2 : 1, solid = 0;
+    for (int j = 0; j < tall; j++) map[x][y + j][z] = t;
+    const int from[3] = {x, y, z}, to[3] = {x + 1, y + tall, z + 1};
+    int n = mesh(v, solid, from, to, HELDV);
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 4; j++)
+            for (int k = 0; k < 3; k++) {
+                map[x - 1 + i][y - 1 + j][z - 1 + k] = oldMap[i][j][k];
+                off[x - 1 + i][y - 1 + j][z - 1 + k] = oldOff[i][j][k];
+            }
+    for (int i = 0; i < n; i++) {
+        v[i].x = (v[i].x - x - 0.5f) / tall;
+        v[i].y = (v[i].y - y - 0.5f * tall) / tall; // doors are shrunk to fit
+        v[i].z = (v[i].z - z - 0.5f) / tall;
+        if (v[i].a < 130) v[i].a = 130;              // still easy to see at night
+    }
+    return n;
+}
+}
+
+#include "mobs.h"
+#include "playerview.h"
+#include "items.h"
+#include "chest.h"
+#include "pets.h"
+#include "invmenu.h"
+#include "pause.h"
+static void runWorld(unsigned seed, int mode, int diff, C3D_RenderTarget *top, C3D_RenderTarget *bottom) {
+    using namespace bw;
+    const char *names[TYPES] = {"", "Grass", "Dirt", "Stone", "Wood", "Leaves", "Planks", "Sand", "Glass", "Rose", "Daisy", "Torch", "Water", "Bed", "Table", "Chair", "Rug",
+        "Lantern", "Dresser", "Stool", "Bookshelf", "Pot", "Painting", "Candle", "Vines", "Birch", "Oak", "Redwood",
+        "Sofa", "Armchair", "Rocker", "TV", "Lowtable", "Curtain", "Fridge", "Stove", "Sink", "Microwave", "Farmland", "Wheat", "Carrot", "Potato", "Tomato", "Cabbage", "Seagrass", "Door", "Chest", "Pink wood", "Pink log", "Blossoms", "Fence", "Bloom", "Pink door"};
+    const int rgb[TYPES][3] = {{0, 0, 0}, {105, 180, 60}, {135, 95, 60}, {130, 130, 135}, {110, 80, 45}, {240, 155, 190}, {170, 132, 80}, {218, 204, 150}, {200, 230, 240}, {220, 40, 50}, {245, 205, 40}, {255, 190, 60}, {50, 110, 220}, {190, 50, 60}, {170, 132, 80}, {170, 132, 80}, {190, 50, 60},
+        {255, 200, 90}, {170, 132, 80}, {230, 140, 160}, {110, 80, 45}, {236, 150, 188}, {60, 130, 230}, {255, 230, 170}, {70, 130, 50}, {212, 192, 156}, {188, 126, 68}, {154, 90, 68},
+        {182, 160, 214}, {62, 160, 182}, {146, 102, 64}, {60, 60, 66}, {232, 235, 238}, {222, 132, 148}, {232, 235, 238}, {232, 235, 238}, {232, 235, 238}, {232, 235, 238}, {108, 74, 48}, {204, 164, 52}, {225, 115, 25}, {185, 145, 85}, {210, 40, 30}, {130, 190, 90}, {60, 150, 90}, {170, 132, 80}, {150, 100, 60}, {232, 160, 180}, {92, 52, 68}, {240, 150, 188}, {232, 160, 180}, {245, 170, 200}, {232, 160, 180}};
+    bool creative = mode == 1;
+    int have[TYPES] = {0}, pick = GRASS;
+    int hand = -1, handPick = GRASS; // tool or food in your hand (see items.h), -1 = holding the block
+    auto loading = [&](const char *step) { // stays on screen while the next step runs
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        C2D_TargetClear(top, C2D_Color32(45, 45, 60, 255));
+        C2D_SceneBegin(top);
+        pm::pixelText("Loading world V3", 200, 90, 2, C2D_Color32(255, 255, 255, 255));
+        pm::pixelText(step, 200, 130, 1, C2D_Color32(255, 232, 130, 255));
+        C3D_FrameEnd(0);
+    };
+    const char *safeFile = "sdmc:/3ds/BlockWorld3D/safe3.txt";
+    int unfinished = 0;
+    safeLevel = 5; // first try: everything suspicious is off
+    if (FILE *f = fopen(safeFile, "r")) {
+        if (fscanf(f, "%d %d", &safeLevel, &unfinished) != 2) { safeLevel = 5; unfinished = 0; }
+        fclose(f);
+    }
+    if (unfinished && safeLevel < 5) safeLevel++; // the last start never finished
+    auto noteStart = [&](int waiting) {
+        if (FILE *f = fopen(safeFile, "w")) {
+            fprintf(f, "%d %d\n", safeLevel, waiting);
+            fclose(f);
+        }
+    };
+    noteStart(1);
+    if (safeLevel >= 3) fancyWater = windOn = false;
+    const char *safeText[6] = {"", "Safe 1: no clouds", "Safe 2: + no held block", "Safe 3: + no water/plant effects",
+                               "Safe 4: + no mobs or pets", "Safe 5: + no shader"};
+    int frames = 0;
+    loading("1/4 Building the land");
+    generate(seed);
+    float p[3] = {W / 2 + 0.5f, H - 1, tropical ? 4.5f : D / 2 + 0.5f}, yaw = 0, pitch = -0.2f, vy = 0;
+    while (p[1] > 1 && !blocked(p[0], p[1] - 0.1f, p[2])) p[1] -= 0.1f;
+    C2D_TextBuf tb = C2D_TextBufNew(256);
+    osSetSpeedupEnable(true);
+    irrstInit(); // New 3DS C-Stick
+    u64 last = osGetTime();
+
+    Vtx *vbo = (Vtx *)linearAlloc(MAXV * sizeof(Vtx));
+    if (!vbo) { C2D_TextBufDelete(tb); return; }
+    Vtx *mobVbo = (Vtx *)linearAlloc(MOBV * sizeof(Vtx));
+    if (!mobVbo) { linearFree(vbo); C2D_TextBufDelete(tb); return; }
+    Vtx *heldVbo = (Vtx *)linearAlloc(HELDV * sizeof(Vtx));
+    int heldType = -1, heldVerts = 0;
+    Vtx *playerVbo = (Vtx *)linearAlloc(PLAYERV * sizeof(Vtx));
+    bool zlWas = false;
+    float stride = 0, lastX = p[0], lastZ = p[2];
+    clearMobs();
+    float redFlash = 0;
+    const char *cause = "You died"; // what hurt you last
+    DVLB_s *dvlb = DVLB_ParseFile((u32 *)vshader_shbin, vshader_shbin_size);
+    shaderProgram_s program;
+    shaderProgramInit(&program);
+    shaderProgramSetVsh(&program, &dvlb->DVLE[0]);
+    int loc = shaderInstanceGetUniformLocation(program.vertexShader, "projection");
+    int verts = 0, solid = 0;
+    int skyLoc = shaderInstanceGetUniformLocation(program.vertexShader, "sky");
+    C3D_Tex tex;
+    C3D_TexInit(&tex, 64, 256, GPU_RGBA8);
+    C3D_TexSetFilter(&tex, GPU_NEAREST, GPU_NEAREST);
+    makeTexture(&tex, rgb);
+    static C3D_FogLut fogLut;
+    const Shader *fx = shaderPick && safeLevel < 5 ? &shaderPacks[shaderPick - 1] : nullptr;
+    if (fx) FogLut_Exp(&fogLut, fx->v[9] / 1000.0f, 1.5f, 0.1f, 80.0f);
+    bool dirty = true;
+    touchPosition prevTouch = {};
+    bool dragging = false;
+    const float DAY = 600; // seconds in a full day and night
+    float dayTime = DAY * 0.1f;
+    char msg[48] = "Tap CHAT for commands";
+    int health = 20, hunger = 20, apples = 0, leaves = 0, baked = 0;
+    bool sitting = false;
+    int seat[3] = {0, 0, 0}, seatType = AIR;
+    float seatYaw = 0;
+    int hoe = 0, seeds = 0, wheat = 0, bread = 0, grassBroken = 0;
+    int veg[4] = {0}, bakedPotato = 0, seedPick = 0;
+    int fish = 0, cookedFish = 0;
+    bool fishing = false;
+    u64 biteAt = 0; // when the fish bites
+    int weather = 0; // 0 sunny, 1 rain, 2 storm
+    float weatherTime = 90, gloom = 0, flash = 0, boltTime = 6, thunderTime = 0;
+    int *stock[5] = {&seeds, &veg[0], &veg[1], &veg[2], &veg[3]}; // same order as CROP to CABBAGE
+    float growTime = 0, waterTime = 0, swing = 0; // swing: 1 just after L or R, 0 at rest
+    memset(off, 0, sizeof(off));
+    float hungerTime = 0, healTime = 0, peak = p[1];
+    const float spawn[3] = {p[0], p[1], p[2]};
+    int sticks = 0, pickaxe = 0;
+    bool invOpen = false;
+    loading("2/4 Reading your save");
+    char path[64];
+    snprintf(path, sizeof(path), "sdmc:/3ds/BlockWorld3D/w%u.dat", seed);
+    if (FILE *f = fopen(path, "rb")) { // load the saved world
+        Save sv;
+        static unsigned char loaded[W][H][D];
+        bool small = false;
+        auto grid = [&](unsigned char (*to)[H][D]) { // an old save fills one corner of the new world
+            if (!small) {
+                if (fread(loaded, sizeof(loaded), 1, f) != 1) return false;
+                memcpy(to, loaded, sizeof(loaded));
+                return true;
+            }
+            static unsigned char old[48][H][48];
+            if (fread(old, sizeof(old), 1, f) != 1) return false;
+            for (int x = 0; x < 48; x++)
+                for (int y = 0; y < H; y++) memcpy(to[x][y], old[x][y], 48);
+            return true;
+        };
+        bool head = fread(&sv, sizeof(sv), 1, f) == 1 && (sv.magic == MAGIC || sv.magic == OLDMAGIC);
+        small = head && sv.magic == OLDMAGIC;
+        if (head && grid(map)) {
+            p[0] = sv.x; p[1] = sv.y; p[2] = sv.z; yaw = sv.yaw; pitch = sv.pitch; dayTime = sv.time;
+            health = sv.health; hunger = sv.hunger; apples = sv.apples; creative = sv.creative;
+            sticks = sv.sticks; pickaxe = sv.pickaxe;
+            for (int i = 0; i < 32; i++) have[i] = sv.have[i];
+            int more[32] = {0}; // not in older saves
+            if (fread(more, sizeof(more), 1, f) == 1) {
+                for (int i = 32; i < TYPES; i++) have[i] = more[i - 32];
+                if (!grid(off) || fread(&baked, sizeof(baked), 1, f) != 1) {
+                    memset(off, 0, sizeof(off));
+                    baked = 0;
+                }
+                int farm[4];
+                if (fread(farm, sizeof(farm), 1, f) == 1) { hoe = farm[0]; seeds = farm[1]; wheat = farm[2]; bread = farm[3]; }
+                int extra[5];
+                if (fread(extra, sizeof(extra), 1, f) == 1) {
+                    int sea[2]; // not in older saves
+                    if (fread(sea, sizeof(sea), 1, f) == 1) { fish = sea[0]; cookedFish = sea[1]; }
+                    for (int i = 0; i < 4; i++) veg[i] = extra[i];
+                    bakedPotato = extra[4];
+                }
+            }
+            peak = p[1];
+            strcpy(msg, "World loaded");
+        }
+        fclose(f);
+    }
+
+    char chestPath[64];
+    snprintf(chestPath, sizeof(chestPath), "sdmc:/3ds/BlockWorld3D/w%u.chest", seed);
+    loadChests(chestPath);
+    int gear[10] = {0}; // extra tools made (bits), one spare slot, then how many of each of the 8 treats
+    float eating = 0;   // seconds R has been held on food
+    char gearPath[64];
+    snprintf(gearPath, sizeof(gearPath), "sdmc:/3ds/BlockWorld3D/w%u.gear", seed);
+    if (FILE *f = fopen(gearPath, "rb")) {
+        if (fread(gear, sizeof(int), 2, f) != 2) gear[0] = gear[1] = 0;
+        if (fread(gear + 2, sizeof(int), 8, f) != 8) memset(gear + 2, 0, 8 * sizeof(int)); // not in older saves
+        fclose(f);
+    }
+    loading("3/4 Loading pets and add-ons");
+    loadPets(p);
+    int addonLoaded = 0;
+    for (int i = 0; i < PET_TYPES; i++) addonLoaded += pets[i].count > 0;
+    snprintf(msg, sizeof(msg), "Add-on mobs: %d, PatPat: %s", addonLoaded, patOn ? "ON" : "OFF");
+    bool invTap = false; // a tap for the inventory menu
+    int tapX = 0, tapY = 0;
+    const char *itemNames[CHEST_ITEMS];
+    int *bag[CHEST_ITEMS], items = 0;
+    auto addItem = [&](const char *name, int *count) { itemNames[items] = name; bag[items++] = count; };
+    for (int i = GRASS; i <= MICROWAVE; i++)
+        if (i != WATER) addItem(names[i], &have[i]);
+    addItem(names[DOOR], &have[DOOR]);
+    addItem(names[CHEST], &have[CHEST]);
+    addItem("Sticks", &sticks);
+    addItem("Wheat", &wheat);
+    addItem("Bread", &bread);
+    addItem("Apples", &apples);
+    addItem("Baked apples", &baked);
+    addItem("Fish", &fish);
+    addItem("Cooked fish", &cookedFish);
+    addItem("Wheat seeds", &seeds);
+    addItem("Carrots", &veg[0]);
+    addItem("Potatoes", &veg[1]);
+    addItem("Tomatoes", &veg[2]);
+    addItem("Cabbages", &veg[3]);
+    addItem("Baked potatoes", &bakedPotato);
+    for (int i = PLANKP; i <= DOORP; i++) addItem(names[i], &have[i]);
+
+    if (safeLevel) snprintf(msg, sizeof(msg), "%s", safeText[safeLevel]);
+    loading(safeLevel ? safeText[safeLevel] : "4/4 Drawing the first frame");
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 down = hidKeysDown(), held = hidKeysHeld();
+        if (down & KEY_SELECT) {
+            if (runPause(top, bottom)) break;
+            last = osGetTime();
+            dragging = fishing = false;
+            continue;
+        }
+        u64 now = osGetTime();
+        float dt = (now - last) / 1000.0f;
+        if (dt > 0.1f) dt = 0.1f;
+        last = now;
+
+        if (down & (KEY_L | KEY_R)) swing = 1;
+        else swing = swing > dt * 4 ? swing - dt * 4 : 0;
+
+        // look
+        irrstScanInput();
+        held |= irrstKeysHeld() & (KEY_CSTICK_LEFT | KEY_CSTICK_RIGHT | KEY_CSTICK_UP | KEY_CSTICK_DOWN);
+        if (held & KEY_CSTICK_LEFT) yaw -= 2 * dt * lookSpeed / 2;
+        if (held & KEY_CSTICK_RIGHT) yaw += 2 * dt * lookSpeed / 2;
+        if (held & KEY_CSTICK_UP) pitch += (invertY ? -1.5f : 1.5f) * dt * lookSpeed / 2;
+        if (held & KEY_CSTICK_DOWN) pitch -= (invertY ? -1.5f : 1.5f) * dt * lookSpeed / 2;
+        if (held & KEY_Y) yaw -= 2 * dt * lookSpeed / 2;
+        if (held & KEY_X) pitch += 1.5f * dt * lookSpeed / 2;
+        if (held & KEY_B) pitch -= 1.5f * dt * lookSpeed / 2;
+        bool zl = irrstKeysHeld() & KEY_ZL; // New 3DS: change view
+        if (zl && !zlWas) viewMode = (viewMode + 1) % 3;
+        zlWas = zl;
+        // touch: tap the hotbar, or drag above it to look around
+        touchPosition tp = {};
+        if (held & KEY_TOUCH) hidTouchRead(&tp);
+        if (down & KEY_TOUCH) {
+            int barEnd = menuPage(pick) == 1 || menuPage(pick) == 2 ? 62 : menuPage(pick) == 0 ? 66 : 44; // hotbar is at the top
+            dragging = !invOpen && tp.py >= 110;
+            bool onInv = invOpen ? tp.px >= 180 && tp.px < 242 && tp.py < 40 : tp.px >= 104 && tp.px < 152 && tp.py >= 70 && tp.py < 108;
+            if (onInv) { invOpen = !invOpen; dragging = false; }
+            else if (invOpen && (tp.py >= 40 || tp.px < 178)) { invTap = true; tapX = tp.px; tapY = tp.py; }
+            if (!invOpen && !dragging && tp.py < barEnd && tp.px >= 4 && tp.px < 316)
+                {
+                int page = menuPage(pick), slot = (tp.py >= 33 ? 6 : 0) + (tp.px - 4) / 52;
+                if (page == 4) pick = PLANKP + ((tp.px - 4) / 52 > 5 ? 5 : (tp.px - 4) / 52);
+                else if (page == 3) { const int five[5] = {BIRCH, OAK, REDWOOD, DOOR, CHEST}; int k = (tp.px - 4) / 63; pick = five[k > 4 ? 4 : k]; }
+                else if (page == 1) pick = BED + slot;
+                else if (page == 2) { if (SOFA + slot <= MICROWAVE) pick = SOFA + slot; }
+                else { int k = (tp.px - 7) / 34; pick = GRASS + barStart + (k < 0 ? 0 : k > 8 ? 8 : k); }
+            }
+        } else if ((held & KEY_TOUCH) && dragging) {
+            yaw += ((int)tp.px - (int)prevTouch.px) * 0.006f * lookSpeed;
+            pitch -= ((int)tp.py - (int)prevTouch.py) * (invertY ? -0.006f : 0.006f) * lookSpeed;
+        }
+        if (!(held & KEY_TOUCH)) dragging = false;
+        prevTouch = tp;
+        if (pitch > 1.4f) pitch = 1.4f;
+        if (pitch < -1.4f) pitch = -1.4f;
+
+        // move
+        circlePosition cp;
+        hidCircleRead(&cp);
+        float side = abs(cp.dx) > 30 ? cp.dx / 156.0f : 0, fwd = abs(cp.dy) > 30 ? cp.dy / 156.0f : 0;
+        // moving or jumping gets you out of your seat
+        if (sitting && (side || fwd || (down & (KEY_DUP | KEY_A)) || get(seat[0], seat[1], seat[2]) != seatType)) sitting = false;
+        float sy = sinf(yaw), cy = cosf(yaw);
+        // hold D-pad down to crouch. in Creative only on the ground, so it still flies you down
+        bool crouch = (held & KEY_DDOWN) && !sitting && (!creative || blocked(p[0], p[1] - 0.1f, p[2]));
+        // furniture: crouch + R picks it up or puts it down, crouch + L turns it, crouch + START removes it
+        if (crouch && (down & (KEY_R | KEY_L | KEY_START))) {
+            float from[3] = {p[0], p[1] + 1.25f, p[2]};
+            float look[3] = {sy * cosf(pitch), sinf(pitch), cy * cosf(pitch)};
+            Hit wall = trace(from, look, 4);
+            Pet *aim = carried ? carried : aimedPet(from, look, wall.block && wall.dist < 4 ? wall.dist : 4);
+            if (aim && aim->still) {
+                if (down & KEY_START) {
+                    aim->hidden = true;
+                    carried = nullptr;
+                    snprintf(msg, sizeof(msg), "Removed %s", aim->name);
+                } else if (down & KEY_R) {
+                    carried = carried ? nullptr : aim;
+                    snprintf(msg, sizeof(msg), carried ? "Moving %s" : "Placed %s", aim->name);
+                    playSfx(SFX_PLACE);
+                } else if (!carried) aim->yaw += 0.7854f;
+                down &= ~(KEY_R | KEY_L | KEY_START);
+                held &= ~(KEY_R | KEY_L | KEY_START);
+            }
+        }
+        if (crouch && patOn) { // crouch + A pats instead of jumping
+            if (down & KEY_A) {
+                float from[3] = {p[0], p[1] + 1.25f, p[2]};
+                float look[3] = {sy * cosf(pitch), sinf(pitch), cy * cosf(pitch)};
+                Hit wall = trace(from, look, 4);
+                Pet *pet = aimedPet(from, look, wall.block && wall.dist < 4 ? wall.dist : 4);
+                if (pet && pet->pat <= 0) {
+                    pet->pat = PAT_TIME;
+                    playSfx(SFX_PAT);
+                    snprintf(msg, sizeof(msg), "You patted %s", pet->name);
+                }
+            }
+            down &= ~KEY_A;
+            held &= ~KEY_A;
+        }
+        float walk = crouch ? 2 : 4;
+        float nx = p[0] + (sy * fwd + cy * side) * walk * dt;
+        float nz = p[2] + (cy * fwd - sy * side) * walk * dt;
+        if (!blocked(nx, p[1], p[2])) p[0] = nx;
+        if (!blocked(p[0], p[1], nz)) p[2] = nz;
+        bool swim = isWet(get((int)floorf(p[0]), (int)floorf(p[1] + 0.3f), (int)floorf(p[2])));
+        if (swim) peak = p[1];
+        if (creative) vy = (held & (KEY_DUP | KEY_A)) ? 5 : (held & KEY_DDOWN) ? -5 : 0;
+        else if (swim) vy = (held & (KEY_DUP | KEY_A)) ? 4 : -1.5f;
+        else {
+            if ((down & (KEY_DUP | KEY_A)) && blocked(p[0], p[1] - 0.1f, p[2])) vy = 7;
+            vy -= 20 * dt;
+        }
+        if (sitting) vy = 0;
+        float ny = p[1] + vy * dt;
+        if (ny < H && !blocked(p[0], ny, p[2])) p[1] = ny;
+        else vy = 0;
+
+        if (!creative) {
+            // landing in water never hurts (checked again after moving)
+            if (isWet(get((int)floorf(p[0]), (int)floorf(p[1] + 0.1f), (int)floorf(p[2])))) peak = p[1];
+            // fall damage: one point per block beyond 3
+            if (blocked(p[0], p[1] - 0.1f, p[2])) {
+                if (peak - p[1] > 3.5f) { health -= (int)(peak - p[1] - 2.5f); cause = "You fell from a high place"; playSfx(SFX_HURT); }
+                peak = p[1];
+            } else if (p[1] > peak) peak = p[1];
+            // walking makes you hungry faster
+            hungerTime += dt * (side || fwd ? 2 : 1);
+            if (hungerTime > 40) { hungerTime = 0; if (hunger > 0) hunger--; }
+            healTime += dt;
+            if (healTime > 4) {
+                healTime = 0;
+                if (hunger >= 18 && health > 0 && health < 20) health++;
+                else if (hunger == 0 && health > 1) health--;
+            }
+            if (health <= 0) { // death screen, then respawn
+                bool quit = runDeath(top, bottom, cause);
+                memcpy(p, spawn, sizeof(p));
+                clearMobs();
+                health = hunger = 20;
+                strcpy(msg, "You died! Back at spawn");
+                vy = 0;
+                peak = p[1];
+                sitting = fishing = dragging = false;
+                redFlash = 0;
+                cause = "You died";
+                if (quit) break;
+                last = osGetTime();
+                continue;
+            }
+        }
+
+        if ((down & KEY_TOUCH) && (invOpen ? tp.px >= 244 && tp.py < 40 : tp.px >= 168 && tp.px < 216 && tp.py >= 70 && tp.py < 108)) { // CHAT button
+            dragging = false;
+            SwkbdState kb;
+            char in[40] = "";
+            swkbdInit(&kb, SWKBD_TYPE_NORMAL, 2, sizeof(in) - 1);
+            swkbdSetHintText(&kb, "Message or /help");
+            if (swkbdInputText(&kb, in, sizeof(in)) == SWKBD_BUTTON_RIGHT && in[0]) {
+                char cmd[40] = "", what[16] = "";
+                for (int i = 0; in[i]; i++) cmd[i] = tolower((unsigned char)in[i]);
+                const char *c = cmd + 1;
+                int n = 64;
+                if (cmd[0] != '/') snprintf(msg, sizeof(msg), "<Player> %s", in);
+                else if (!strncmp(c, "gamemode", 8) || !strncmp(c, "game mode", 9)) {
+                    if (strstr(c, "survival")) { creative = false; peak = p[1]; strcpy(msg, "Game mode: Survival"); }
+                    else if (strstr(c, "creative")) { creative = true; strcpy(msg, "Game mode: Creative"); }
+                    else strcpy(msg, "Use /gamemode survival or creative");
+                } else if (!strcmp(c, "heal")) {
+                    health = hunger = 20;
+                    strcpy(msg, "Healed");
+                } else if (!strcmp(c, "spawn")) {
+                    sitting = false;
+                    memcpy(p, spawn, sizeof(p));
+                    vy = 0;
+                    peak = p[1];
+                    strcpy(msg, "Back at spawn");
+                } else if (sscanf(c, "give %15s %d", what, &n) >= 1) {
+                    strcpy(msg, "Unknown block name");
+                    for (int i = GRASS; i < TYPES; i++) {
+                        if (i > MICROWAVE && i != DOOR && i != CHEST) continue;
+                        char low[16] = "";
+                        for (int k = 0; names[i][k]; k++) low[k] = tolower((unsigned char)names[i][k]);
+                        if (!strcmp(what, low) && n > 0) {
+                            have[i] += n > 999 ? 999 : n;
+                            snprintf(msg, sizeof(msg), "Gave %s", names[i]);
+                        }
+                    }
+                } else if (!strncmp(c, "water", 5)) {
+                    fancyWater = !strstr(c, "off");
+                    makeTexture(&tex, rgb);
+                    dirty = true;
+                    strcpy(msg, fancyWater ? "Water shader on" : "Water shader off");
+                } else if (!strncmp(c, "safe", 4)) { // /safe 0 to 5, used the next time the world opens
+                    const char *digit = strpbrk(c, "012345");
+                    if (digit) {
+                        safeLevel = *digit - '0';
+                        if (FILE *f = fopen("sdmc:/3ds/BlockWorld3D/safe3.txt", "w")) {
+                            fprintf(f, "%d 0\n", safeLevel);
+                            fclose(f);
+                        }
+                        strcpy(msg, "Save & Quit, then open again");
+                    } else strcpy(msg, "Use /safe 0 to 5");
+                } else if (!strncmp(c, "wind", 4)) {
+                    windOn = !strstr(c, "off");
+                    dirty = true;
+                    strcpy(msg, windOn ? "Waving plants on" : "Waving plants off");
+                } else if (!strncmp(c, "weather", 7)) {
+                    int to = strstr(c, "storm") ? 2 : strstr(c, "rain") ? 1 : strstr(c, "sun") ? 0 : -1;
+                    if (to < 0) strcpy(msg, "Use /weather sunny, rain or storm");
+                    else {
+                        weather = to;
+                        weatherTime = 120;
+                        boltTime = 2;
+                        strcpy(msg, to == 0 ? "Sunny now" : to == 1 ? "Rain it is" : "Storm time!");
+                    }
+                } else if (!strncmp(c, "time", 4)) {
+                    if (strstr(c, "sunrise")) { dayTime = DAY * 0.02f; strcpy(msg, "Sunrise: look east"); }
+                    else if (strstr(c, "sunset")) { dayTime = DAY * 0.47f; strcpy(msg, "Sunset: look west"); }
+                    else if (strstr(c, "night")) { dayTime = DAY * 0.75f; strcpy(msg, "Time set to night"); }
+                    else if (strstr(c, "day")) { dayTime = DAY * 0.25f; strcpy(msg, "Time set to day"); }
+                    else strcpy(msg, "Use /time set day or night");
+                } else if (!strcmp(c, "help")) strcpy(msg, "/gamemode give heal spawn time water weather");
+                else strcpy(msg, "Unknown command. Try /help");
+            }
+            last = osGetTime();
+        }
+
+        // put the tool or food away when a block is picked, or when it runs out
+        if (hand >= 0) {
+            int *counts[13] = {&pickaxe, &hoe, &sticks, &cookedFish, &bread, &bakedPotato, &baked, &apples,
+                                  &veg[3], &veg[2], &veg[0], &veg[1], &fish};
+            if (pick != handPick || (hand < 13 && *counts[hand] <= 0) ||
+                (hand >= TREAT && !creative && gear[2 + hand - TREAT] <= 0)) hand = -1;
+        }
+        // break / place
+        float eye[3] = {p[0], p[1] + (crouch ? 1.25f : 1.6f), p[2]};
+        if (sitting) { // only the camera moves, so standing up puts you back where you were
+            eye[0] = seat[0] + 0.5f;
+            eye[1] = seat[1] + 1.25f;
+            eye[2] = seat[2] + 0.5f;
+            if (seatType == ROCKER) {
+                float rock = sinf((now % 6283) / 500.0f);
+                eye[0] += sinf(seatYaw) * 0.08f * rock;
+                eye[2] += cosf(seatYaw) * 0.08f * rock;
+                eye[1] += 0.02f * rock;
+            }
+        }
+        float cps = cosf(pitch), sps = sinf(pitch);
+        float aim[3] = {sy * cps, sps, cy * cps};
+        Hit h = trace(eye, aim, 5);
+        // eating: hold R until the munching is done, like a real snack
+        {
+            int *food[10] = {&cookedFish, &bread, &bakedPotato, &baked, &apples, &veg[3], &veg[2], &veg[0], &veg[1], &fish};
+            int value = 0, *stack = nullptr;
+            if (hand >= 3 && hand < 13) { value = foodValue[hand - 3]; stack = food[hand - 3]; }
+            if (hand >= TREAT) { value = treats[hand - TREAT].food; stack = &gear[2 + hand - TREAT]; }
+            if (value && (hunger < 20 || creative) && !sitting && (held & KEY_R) && h.block != BED) {
+                if ((int)(eating / 0.3f) != (int)((eating + dt) / 0.3f)) playSfx(SFX_EAT);
+                eating += dt;
+                if (eating >= 1.6f) {
+                    eating = 0;
+                    if (!creative) (*stack)--;
+                    hunger = hunger + value > 20 ? 20 : hunger + value;
+                    snprintf(msg, sizeof(msg), "Yum! %s", handNames[hand]);
+                }
+            } else eating = 0;
+        }
+        carryFurniture(p, yaw);
+        updatePets(dt);
+        redFlash = redFlash > dt * 2 ? redFlash - dt * 2 : 0;
+        {
+            int attacker = SLIME;
+            int damage = updateMobs(dt, p, creative ? 0 : diff, sinf(dayTime / DAY * 6.2832f) < 0, attacker);
+            if (damage) {
+                health -= damage;
+                cause = mobDeaths[attacker];
+                redFlash = 1;
+                sitting = false;
+                strcpy(msg, "Ouch! Press L to fight back");
+                playSfx(SFX_HURT);
+            }
+            const char *who = nullptr;
+            int bite = petAttacks(dt, p, creative ? 0 : diff, who);
+            if (bite) {
+                static char how[48];
+                snprintf(how, sizeof(how), "%s got you", who);
+                health -= bite;
+                cause = how;
+                redFlash = 1;
+                sitting = false;
+                strcpy(msg, "Ouch! Press L to fight back");
+                playSfx(SFX_HURT);
+            }
+        }
+        Pet *scary = (down & KEY_L) ? aimedPet(eye, aim, h.block && h.dist < 4 ? h.dist : 4) : nullptr;
+        if (scary && scary->bad) { // hit an add-on monster
+            scary->hp -= hand == 13 ? 6 : pickaxe ? 4 : 2;
+            scary->vy = 4;
+            if (scary->hp <= 0) {
+                scary->hidden = true;
+                snprintf(msg, sizeof(msg), "Defeated %s!", scary->name);
+                playSfx(SFX_COIN);
+            } else playSfx(SFX_BREAK);
+            down &= ~KEY_L;
+        }
+        int foe = (down & KEY_L) ? aimedMob(eye, aim, h.block && h.dist < 4 ? h.dist : 4) : -1;
+        if (foe >= 0) { // hit the mob instead of breaking a block
+            Mob &m = mobs[foe];
+            m.hp -= hand == 13 ? 6 : pickaxe ? 4 : 2; // 13 = sword
+            m.hurt = 0.25f;
+            m.vy = 4;
+            float bx = m.x + sy * 0.5f, bz = m.z + cy * 0.5f; // knockback
+            if (!swims(m.type) && !blocked(bx, m.y, bz)) { m.x = bx; m.z = bz; }
+            if (m.hp <= 0) {
+                m.alive = false;
+                snprintf(msg, sizeof(msg), "Defeated: %s!", mobNames[m.type]);
+                playSfx(SFX_COIN);
+            } else playSfx(SFX_BREAK);
+            down &= ~KEY_L;
+        }
+        if (h.block == FARMLAND && (down & (KEY_DLEFT | KEY_DRIGHT))) { // choose what to plant
+            seedPick = (seedPick + ((down & KEY_DRIGHT) ? 1 : 4)) % 5;
+            snprintf(msg, sizeof(msg), "Plant: %s (%d)", names[CROP + seedPick], *stock[seedPick]);
+            down &= ~(KEY_DLEFT | KEY_DRIGHT);
+        }
+        if (down & KEY_DLEFT) pick = pick == GRASS ? DOORP : pick == DOOR ? MICROWAVE : pick == PLANKP ? CHEST : pick - 1;
+        if (down & KEY_DRIGHT) pick = pick == DOORP ? GRASS : pick == CHEST ? PLANKP : pick == MICROWAVE ? DOOR : pick + 1;
+        auto pickCrop = [&]() { // h is a crop
+            playSfx(SFX_BREAK);
+            bool ripe = off[h.cell[0]][h.cell[1]][h.cell[2]] >= RIPE;
+            int kind = h.block - CROP;
+            if (!creative) {
+                *stock[kind] += !ripe ? 1 : h.block == CROP || h.block == CABBAGE ? 2 : 3;
+                if (ripe && h.block == CROP) wheat++;
+            }
+            if (ripe) snprintf(msg, sizeof(msg), "Harvested %s!", names[h.block]);
+            else strcpy(msg, "Picked too early");
+            map[h.cell[0]][h.cell[1]][h.cell[2]] = AIR;
+            off[h.cell[0]][h.cell[1]][h.cell[2]] = 0;
+            dirty = true;
+        };
+        // fishing: is there water where you're looking, before any solid block?
+        bool atWater = false;
+        for (float d = 0.2f; d < (h.block ? h.dist : 5) && !atWater; d += 0.2f)
+            atWater = get((int)floorf(eye[0] + aim[0] * d), (int)floorf(eye[1] + aim[1] * d), (int)floorf(eye[2] + aim[2] * d)) == WATER;
+        if (fishing && (side || fwd || sitting)) { fishing = false; strcpy(msg, "You stopped fishing"); }
+        if (fishing) {
+            if (now > biteAt + 1500) { fishing = false; strcpy(msg, "It got away..."); }
+            else if (now >= biteAt && now - (u64)(dt * 1000) < biteAt) { strcpy(msg, "! ! ! Press START ! ! !"); playSfx(SFX_COIN); }
+        }
+        if (down & KEY_START) { // use what you're looking at, otherwise eat
+            if (sitting) sitting = false;
+            else if (fishing) {
+                fishing = false;
+                if (now >= biteAt) { fish++; snprintf(msg, sizeof(msg), "Caught a fish! (%d)", fish); playSfx(SFX_CRAFT); }
+                else strcpy(msg, "Too early!");
+            } else if (atWater && !side && !fwd) {
+                fishing = true;
+                biteAt = now + 2000 + rand() % 4000;
+                strcpy(msg, "Fishing... wait for the !");
+                playSfx(SFX_PLACE);
+            }
+            else if (isSeat(h.block)) {
+                if (isCube(get(h.cell[0], h.cell[1] + 1, h.cell[2]))) strcpy(msg, "No room to sit there");
+                else if (!creative && !swim && !blocked(p[0], p[1] - 0.1f, p[2])) strcpy(msg, "Land first, then sit");
+                else {
+                    sitting = true;
+                    memcpy(seat, h.cell, sizeof(seat));
+                    seatType = h.block;
+                    seatYaw = yaw = facing(seat[0], seat[1], seat[2]) * 1.5708f;
+                    pitch = -0.15f;
+                    strcpy(msg, "Comfy! START to stand up");
+                }
+            } else if (isDoor(h.block)) {
+                int x = h.cell[0], y = h.cell[1], z = h.cell[2];
+                if (isDoor(get(x, y - 1, z))) y--; // lower half
+                unsigned char open = !off[x][y][z];
+                off[x][y][z] = off[x][y + 1][z] = open;
+                if (!open && blocked(p[0], p[1], p[2])) off[x][y][z] = off[x][y + 1][z] = 1; // you are in the doorway
+                dirty = true;
+                playSfx(SFX_PLACE);
+            } else if (h.block == CHEST) {
+                openChest(h.cell[0] < 48 && h.cell[2] < 48 ? h.cell[0] + h.cell[1] * 48 + h.cell[2] * 48 * H // same numbers as old worlds
+                                                     : 100000 + h.cell[0] + h.cell[1] * W + h.cell[2] * W * H, itemNames, bag, items, top, bottom);
+                last = osGetTime();
+            } else if (isSwitch(h.block)) {
+                unsigned char &o = off[h.cell[0]][h.cell[1]][h.cell[2]];
+                o = !o;
+                dirty = true;
+                strcpy(msg, o ? "Switched off" : "Switched on");
+            } else if (h.block == STOVE) {
+                if (creative) strcpy(msg, "Something smells delicious!");
+                else if (fish) { fish--; cookedFish++; strcpy(msg, "You cooked a fish!"); }
+                else if (apples) { apples--; baked++; strcpy(msg, "You baked an apple!"); }
+                else if (veg[1]) { veg[1]--; bakedPotato++; strcpy(msg, "You baked a potato!"); }
+                else strcpy(msg, "Bring a fish, apple or potato");
+            } else if (isCrop(h.block)) {
+                int grown = off[h.cell[0]][h.cell[1]][h.cell[2]];
+                if (grown >= RIPE) pickCrop();
+                else snprintf(msg, sizeof(msg), "%s: %d%% grown", names[h.block], grown * 100 / RIPE);
+            } else if ((h.block == GRASS || h.block == DIRT) && (hoe || creative) && h.cell[1] + 1 < H && !get(h.cell[0], h.cell[1] + 1, h.cell[2])) {
+                map[h.cell[0]][h.cell[1]][h.cell[2]] = FARMLAND;
+                dirty = true;
+                strcpy(msg, "Tilled the soil");
+            } else if (h.block == FARMLAND && (creative || seeds || veg[0] || veg[1] || veg[2] || veg[3]) && h.cell[1] + 1 < H && !get(h.cell[0], h.cell[1] + 1, h.cell[2])) {
+                while (!creative && !*stock[seedPick]) seedPick = (seedPick + 1) % 5; // ran out: use the next kind
+                map[h.cell[0]][h.cell[1] + 1][h.cell[2]] = CROP + seedPick;
+                off[h.cell[0]][h.cell[1] + 1][h.cell[2]] = 0;
+                if (!creative) (*stock[seedPick])--;
+                dirty = true;
+                snprintf(msg, sizeof(msg), "Planted %s", names[CROP + seedPick]);
+            } else if (!creative && hunger < 20) {
+                int food = 0;
+                if (cookedFish) { cookedFish--; food = 8; }
+                else if (bread) { bread--; food = 8; }
+                else if (bakedPotato) { bakedPotato--; food = 8; }
+                else if (baked) { baked--; food = 8; }
+                else if (apples) { apples--; food = 4; }
+                else if (veg[3] > 1) { veg[3]--; food = 4; }
+                else if (veg[2] > 1) { veg[2]--; food = 3; }
+                else if (veg[0] > 1) { veg[0]--; food = 3; }
+                hunger = hunger + food > 20 ? 20 : hunger + food;
+                if (food) playSfx(SFX_EAT);
+            }
+        }
+        if (sitting) {
+            // no breaking or placing from a seat
+        } else if (h.block == BED && (down & KEY_R)) { // sleep
+            if (dayTime > DAY * 0.5f) { dayTime = DAY * 0.05f; strcpy(msg, "Good morning!"); }
+            else strcpy(msg, "You can only sleep at night");
+        } else if (isCrop(h.block) && (down & KEY_L)) {
+            pickCrop();
+        } else if (h.block == CHEST && (down & KEY_L) && findChest(h.cell[0] + h.cell[1] * W + h.cell[2] * W * H)) {
+            strcpy(msg, "Empty the chest first");
+        } else if (h.block && !isDoor(h.block) && (down & KEY_L) &&
+                   (isDoor(get(h.cell[0], h.cell[1] + 1, h.cell[2])) || get(h.cell[0], h.cell[1] + 1, h.cell[2]) == CHEST)) {
+            strcpy(msg, "Break what's on top first");
+        } else if (h.block && (down & KEY_L) && h.cell[1] > 0) {
+            if (isDoor(h.block)) { // remove the other half too
+                int other = isDoor(get(h.cell[0], h.cell[1] - 1, h.cell[2])) ? h.cell[1] - 1 : h.cell[1] + 1;
+                map[h.cell[0]][other][h.cell[2]] = AIR;
+                off[h.cell[0]][other][h.cell[2]] = 0;
+            }
+            if (creative || h.block != STONE || pickaxe) have[h.block == FARMLAND ? DIRT : h.block]++;
+            if (!creative && h.block == GRASS && ++grassBroken % 2 == 0) { // every 2nd grass block, a different kind each time
+                int kind = (grassBroken / 2 - 1) % 5;
+                (*stock[kind])++;
+                snprintf(msg, sizeof(msg), "Found: %s", kind ? names[CROP + kind] : "Wheat seeds");
+            }
+            else if (!creative && h.block == STONE && !pickaxe) strcpy(msg, "Craft a pickaxe to collect stone");
+            // 1 in 10 natural stones hides a diamond (placed stone is marked in "off", so it can't be farmed)
+            if (!creative && h.block == STONE && pickaxe && !off[h.cell[0]][h.cell[1]][h.cell[2]] && rand() % 10 == 0) {
+                gems.diamonds++;
+                saveGems();
+                playSfx(SFX_COIN);
+                snprintf(msg, sizeof(msg), "Found a diamond! You have %d", gems.diamonds);
+            }
+            if (!creative && h.block == LEAF && ++leaves % 5 == 0) apples++; // every 5th leaf
+            map[h.cell[0]][h.cell[1]][h.cell[2]] = h.block == SEAGRASS ? WATER : AIR;
+            off[h.cell[0]][h.cell[1]][h.cell[2]] = 0;
+            playSfx(SFX_BREAK);
+            if (h.cell[1] + 1 < H && map[h.cell[0]][h.cell[1] + 1][h.cell[2]] && !isCube(map[h.cell[0]][h.cell[1] + 1][h.cell[2]]) &&
+                map[h.cell[0]][h.cell[1] + 1][h.cell[2]] != WATER)
+                map[h.cell[0]][h.cell[1] + 1][h.cell[2]] = map[h.cell[0]][h.cell[1] + 1][h.cell[2]] == SEAGRASS ? WATER : AIR;
+            dirty = true;
+        } else if (hand >= 0 && (down & KEY_R)) { // tools and food can't be placed
+        } else if (h.block && (down & KEY_R) && h.prev[1] < H && (creative || have[pick]) &&
+                   (isCube(pick) || pick == WATER ||
+                    (get(h.prev[0], h.prev[1], h.prev[2]) != WATER && supported(pick, h.prev[0], h.prev[1], h.prev[2])))) {
+            unsigned char &b = map[h.prev[0]][h.prev[1]][h.prev[2]];
+            unsigned char old = b;
+            b = pick;
+            off[h.prev[0]][h.prev[1]][h.prev[2]] = pick == STONE; // 1 = placed by you: no diamond
+            dirty = true;
+            unsigned char *above = isDoor(pick) ? &map[h.prev[0]][h.prev[1] + 1][h.prev[2]] : nullptr;
+            if (above) { *above = pick; off[h.prev[0]][h.prev[1] + 1][h.prev[2]] = 0; }
+            if (blocked(p[0], p[1], p[2])) { b = old; if (above) *above = AIR; } // not inside yourself
+            else if (!creative) have[pick]--;
+            if (b != old) playSfx(SFX_PLACE);
+        }
+
+        // weather changes every minute or two; after rain or a storm it turns sunny again
+        weatherTime -= dt;
+        if (weatherTime <= 0) {
+            weather = weather ? 0 : rand() % 3 ? 1 : 2;
+            weatherTime = weather ? 45 + rand() % 46 : 90 + rand() % 91;
+            strcpy(msg, weather == 0 ? "The sun is out!" : weather == 1 ? "It's starting to rain" : "A storm is coming!");
+        }
+        float want = weather == 0 ? 0 : weather == 1 ? 0.6f : 1;
+        gloom += want > gloom ? fminf(want - gloom, dt * 0.3f) : -fminf(gloom - want, dt * 0.3f);
+        setRain(weather);
+        flash = flash > dt * 4 ? flash - dt * 4 : 0;
+        if (weather == 2 && (boltTime -= dt) <= 0) { // lightning first, thunder a moment later
+            flash = 1;
+            thunderTime = 0.4f + (rand() % 100) / 100.0f;
+            boltTime = 5 + rand() % 9;
+        }
+        if (thunderTime > 0 && (thunderTime -= dt) <= 0) playSfx(SFX_THUNDER);
+
+        growTime += dt;
+        if (growTime >= 1) { // once a second; water within 4 blocks doubles the speed
+            growTime -= 1;
+            for (int x = 0; x < W; x++)
+            for (int y = 1; y < H; y++)
+            for (int z = 0; z < D; z++) {
+                if (!isCrop(map[x][y][z]) || off[x][y][z] >= RIPE) continue;
+                bool wet = false;
+                if (weather) { // rain waters crops under the open sky
+                    wet = true;
+                    for (int up = y + 1; up < H; up++)
+                        if (map[x][up][z]) wet = false;
+                }
+                for (int dx = -4; dx <= 4; dx++)
+                    for (int dz = -4; dz <= 4; dz++)
+                        if (get(x + dx, y - 1, z + dz) == WATER) wet = true;
+                int before = off[x][y][z] * 3 / RIPE;
+                int after = off[x][y][z] + (wet ? 2 : 1);
+                off[x][y][z] = after > RIPE ? RIPE : after;
+                if (off[x][y][z] * 3 / RIPE != before) dirty = true;
+            }
+        }
+
+        // third person: the camera leaves your head, but you still aim from it
+        float bodyYaw = sitting ? seatYaw : yaw, camYaw = yaw;
+        float body[3] = {sitting ? eye[0] : p[0], sitting ? seat[1] - 0.17f : p[1], sitting ? eye[2] : p[2]};
+        if (viewMode) {
+            // view 2 looks back at your face
+            if (viewMode == 2) { camYaw += 3.1416f; sps = -sps; }
+            sy = sinf(camYaw); cy = cosf(camYaw);
+            float back[3] = {-sy * cps, -sps, -cy * cps}, far = 0.2f;
+            while (far < 4) { // stop before going into a wall
+                float t = far + 0.3f;
+                if (isCube(get((int)floorf(eye[0] + back[0] * t), (int)floorf(eye[1] + back[1] * t), (int)floorf(eye[2] + back[2] * t)))) break;
+                far += 0.1f;
+            }
+            for (int i = 0; i < 3; i++) eye[i] += back[i] * far;
+        }
+
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        if (frames < 3 && ++frames == 3) noteStart(0); // two whole frames were drawn: it works
+        dayTime = fmodf(dayTime + dt, DAY);
+        if (fancyWater && (now / 100) != ((now - (u64)(dt * 1000)) / 100)) animateWater(&tex, waterTime);
+        float angle = dayTime / DAY * 6.2832f, sunH = sinf(angle);
+        float day = 0.5f + sunH * 2; // 0 = night, 1 = day, between = dawn and dusk
+        day = day < 0 ? 0 : day > 1 ? 1 : day;
+        float dusk = 1 - fabsf(sunH) * 2.5f; // sunrise and sunset glow
+        if (dusk < 0) dusk = 0;
+        auto blend = [&](int nr, int ng, int nb, int dr, int dg, int db, int gr, int gg, int gb) {
+            float r = nr + (dr - nr) * day, g = ng + (dg - ng) * day, b = nb + (db - nb) * day;
+            return C2D_Color32((int)(r + (gr - r) * dusk), (int)(g + (gg - g) * dusk), (int)(b + (gb - b) * dusk), 255);
+        };
+        // deep blue by day, teal over orange at sunset
+        u32 high = blend(12, 18, 44, 62, 104, 160, 40, 66, 104);
+        u32 mid = blend(24, 34, 68, 112, 158, 204, 118, 146, 150);
+        u32 low = blend(40, 46, 80, 196, 214, 228, 248, 150, 62);
+        if (fx) { // blend the sky toward the shader's colors, darker at night
+            auto mixSky = [&](u32 c, int at) {
+                float k = 0.25f + 0.75f * day;
+                int out[3];
+                for (int i = 0; i < 3; i++)
+                    out[i] = (int)(((c >> (8 * i)) & 255) * 0.3f + fx->v[at + i] * k * 0.7f);
+                return C2D_Color32(out[0], out[1], out[2], 255);
+            };
+            high = mixSky(high, 3);
+            low = mixSky(low, 6);
+            mid = blend(24, 34, 68, 112, 158, 204, 118, 146, 150);
+        }
+        auto cloudy = [&](u32 c) { // grey the sky when the weather turns
+            const int grey[3] = {96, 104, 122};
+            int out[3];
+            for (int i = 0; i < 3; i++) {
+                int was = (c >> (8 * i)) & 255;
+                out[i] = (int)(was + (grey[i] * (0.25f + 0.75f * day) - was) * gloom);
+            }
+            return C2D_Color32(out[0], out[1], out[2], 255);
+        };
+        high = cloudy(high);
+        low = cloudy(low);
+        mid = cloudy(mid);
+        for (int i = 0; i < 3; i++) waterSky[i] = (mid >> (8 * i)) & 255;
+        C2D_TargetClear(top, low);
+        C2D_SceneBegin(top);
+        C2D_Flush(); // sky, sun and moon are painted behind the blocks
+        C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+        float horizon = 120 + sps / cps * 230; // the glow follows where you look
+        if (horizon > 170) C2D_DrawRectSolid(0, 0, 0, 400, horizon - 170, high);
+        C2D_DrawRectangle(0, horizon - 170, 0, 400, 110, high, high, mid, mid);
+        C2D_DrawRectangle(0, horizon - 60, 0, 400, 60, mid, mid, low, low);
+        for (int i = 0; i < 2; i++) {
+            float sign = i ? -1 : 1, dx = cosf(angle) * sign, dy = sunH * sign;
+            float ahead = sy * cps * dx + sps * dy;
+            if (ahead < 0.3f || gloom > 0.3f) continue; // hidden by clouds
+            float px = 200 + (cy * dx) / ahead * 230, py = 120 - (-sps * sy * dx + cps * dy) / ahead * 230;
+            float r = i ? 9 : 11;
+            for (int g = 5; g > 0; g--) // soft glow, warm at sunset
+                C2D_DrawCircleSolid(px, py, 0, r + g * (i ? 3 : 8), i ? C2D_Color32(200, 215, 255, 14) : C2D_Color32(255, 200 + (int)(40 * (1 - dusk)), 120 + (int)(100 * (1 - dusk)), 24));
+            C2D_DrawCircleSolid(px, py, 0, r, i ? C2D_Color32(225, 230, 245, 255) : C2D_Color32(255, 242, 190, 255));
+        }
+        static u64 swayAt = 0;
+        bool blow = windOn && (dirty || now - swayAt >= 66); // about 15 times a second
+        if (dirty) { // rebuild here: the GPU is done with the last frame
+            verts = mesh(vbo, solid);
+            GSPGPU_FlushDataCache(vbo, verts * sizeof(Vtx));
+            dirty = false;
+        }
+        if (blow) {
+            swayAt = now;
+            swayPlants(vbo, (now % 600000) / 1000.0f, 1 + gloom * 0.8f, eye); // stormier = stronger
+            GSPGPU_FlushDataCache(vbo, solid * sizeof(Vtx));
+        }
+        if (fancyWater && verts > solid) {
+            waveWater(vbo, solid, verts, waterTime, eye);
+            GSPGPU_FlushDataCache(vbo + solid, (verts - solid) * sizeof(Vtx));
+        }
+        C2D_Flush();
+        C3D_FrameDrawOn(top);
+        C3D_BindProgram(&program);
+        C3D_AttrInfo *attr = C3D_GetAttrInfo();
+        AttrInfo_Init(attr);
+        AttrInfo_AddLoader(attr, 0, GPU_FLOAT, 3);
+        AttrInfo_AddLoader(attr, 1, GPU_FLOAT, 2);
+        AttrInfo_AddLoader(attr, 2, GPU_UNSIGNED_BYTE, 4);
+        C3D_BufInfo *buffers = C3D_GetBufInfo();
+        BufInfo_Init(buffers);
+        BufInfo_Add(buffers, vbo, sizeof(Vtx), 3, 0x210);
+        C3D_TexBind(0, &tex);
+        C3D_TexEnv *env = C3D_GetTexEnv(0);
+        C3D_TexEnvInit(env);
+        C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR);
+        C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+        for (int i = 1; i < 6; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
+        float lr = fx ? fx->v[0] / 100.0f : 1, lg = fx ? fx->v[1] / 100.0f : 1, lb = fx ? fx->v[2] / 100.0f : 1;
+        float dim = 1 - 0.35f * gloom;
+        lr *= dim; lg *= dim; lb *= dim;
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, skyLoc, (0.34f + 0.66f * day) * lr, (0.3f + 0.66f * day) * lg,
+                      (0.45f + 0.47f * day) * lb, 1); // warm light
+        if (fx) { // distance haze in the horizon color
+            C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
+            C3D_FogColor(low & 0xFFFFFF);
+            C3D_FogLutBind(&fogLut);
+        }
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ZERO);
+        C3D_CullFace(GPU_CULL_NONE);
+        C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+
+        C3D_Mtx proj, view, mvp;
+        Mtx_PerspTilt(&proj, C3D_AngleFromDegrees(fovDegrees[fovPick]), C3D_AspectRatioTop, 0.1f, 80.0f, false);
+        float axes[3][3] = {{cy, 0, -sy}, {-sps * sy, cps, -sps * cy}, {-sy * cps, -sps, -cy * cps}};
+        Mtx_Identity(&view);
+        for (int i = 0; i < 3; i++)
+            view.r[i] = FVec4_New(axes[i][0], axes[i][1], axes[i][2],
+                                  -(axes[i][0] * eye[0] + axes[i][1] * eye[1] + axes[i][2] * eye[2]));
+        Mtx_Multiply(&mvp, &proj, &view);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, loc, &mvp);
+        // clouds first, so the world is drawn over them
+        C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, skyLoc, 1, 1, 1, 1);
+        if (safeLevel < 1) drawClouds(eye, (now % 200000) / 200000.0f, day, dusk, gloom);
+        // then back to the world's settings
+        BufInfo_Init(buffers);
+        BufInfo_Add(buffers, vbo, sizeof(Vtx), 3, 0x210);
+        C3D_TexBind(0, &tex);
+        C3D_TexEnvInit(env);
+        C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR);
+        C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, skyLoc, (0.34f + 0.66f * day) * lr, (0.3f + 0.66f * day) * lg,
+                      (0.45f + 0.47f * day) * lb, 1);
+        if (fx) C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
+        C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+        C3D_AlphaTest(true, GPU_GREATER, 127);
+        if (solid) C3D_DrawArrays(GPU_TRIANGLES, 0, solid);
+        int mobVerts = mobMesh(mobVbo);
+        if (mobVerts && safeLevel < 4) {
+            GSPGPU_FlushDataCache(mobVbo, mobVerts * sizeof(Vtx));
+            BufInfo_Init(buffers);
+            BufInfo_Add(buffers, mobVbo, sizeof(Vtx), 3, 0x210);
+            C3D_SetBufInfo(buffers);
+            C3D_DrawArrays(GPU_TRIANGLES, 0, mobVerts);
+            BufInfo_Init(buffers); // back to the world
+            BufInfo_Add(buffers, vbo, sizeof(Vtx), 3, 0x210);
+            C3D_SetBufInfo(buffers);
+        }
+        float moved = fabsf(p[0] - lastX) + fabsf(p[2] - lastZ);
+        lastX = p[0]; lastZ = p[2];
+        stride = moved > 0.005f && !sitting ? stride + dt * 9 : 0;
+        if (viewMode && playerVbo) {
+            int count = playerMesh(playerVbo, body[0], body[1], body[2], bodyYaw, sinf(stride) * 0.7f, sitting);
+            GSPGPU_FlushDataCache(playerVbo, count * sizeof(Vtx));
+            BufInfo_Init(buffers);
+            BufInfo_Add(buffers, playerVbo, sizeof(Vtx), 3, 0x210);
+            C3D_SetBufInfo(buffers);
+            C3D_DrawArrays(GPU_TRIANGLES, 0, count);
+            BufInfo_Init(buffers);
+            BufInfo_Add(buffers, vbo, sizeof(Vtx), 3, 0x210);
+            C3D_SetBufInfo(buffers);
+        }
+        if (safeLevel < 4) drawPets(buffers, vbo, &tex, camYaw);
+        C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR); // water doesn't hide things
+        if (fancyWater) {
+            waterTime += dt;
+            C3D_AlphaTest(false, GPU_ALWAYS, 0); // this water is more see-through than the cut-out limit
+        }
+        if (verts > solid) C3D_DrawArrays(GPU_TRIANGLES, solid, verts - solid);
+
+        C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+        C3D_AlphaTest(false, GPU_ALWAYS, 0);
+        C2D_Prepare(); // back to 2D
+        C2D_SceneBegin(top);
+        C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_ALL);
+        float sec = (now % 600000) / 1000.0f;
+        if (isWet(get((int)floorf(eye[0]), (int)floorf(eye[1]), (int)floorf(eye[2])))) // under water
+            C2D_DrawRectSolid(0, 0, 0, 400, 240, C2D_Color32(20, 160, 175, 75));
+        if (!sitting && !viewMode) { // your arm, in your character's skin color, and the block you're holding
+            u32 shade = (((handColor & 0xFEFEFE) >> 1) + ((handColor & 0xFCFCFC) >> 2)) | 0xFF000000;
+            float reach = sinf(swing * 3.1416f), ox = -45 * reach, oy = -18 * reach;
+            C2D_DrawTriangle(300 + ox, 240, handColor, 318 + ox, 178 + oy, handColor, 352 + ox, 188 + oy, handColor, 0);
+            C2D_DrawTriangle(300 + ox, 240, handColor, 352 + ox, 188 + oy, handColor, 344 + ox, 240, handColor, 0);
+            C2D_DrawTriangle(352 + ox, 188 + oy, shade, 370 + ox, 200 + oy, shade, 344 + ox, 240, shade, 0);
+            C2D_DrawTriangle(370 + ox, 200 + oy, shade, 372 + ox, 240, shade, 344 + ox, 240, shade, 0);
+            if (safeLevel < 2 && heldVbo && (hand >= 0 || (pick != WATER && (creative || have[pick])))) { // the thing you're holding, in 3D
+                int want = hand >= 0 ? 1000 + hand : pick; // 1000 and up = tools and food
+                if (heldType != want) {
+                    heldVerts = hand >= 0 ? itemMesh(heldVbo, hand) : heldMesh(heldVbo, pick);
+                    heldType = want;
+                    GSPGPU_FlushDataCache(heldVbo, heldVerts * sizeof(Vtx));
+                }
+                C2D_Flush();
+                C3D_BindProgram(&program);
+                C3D_AttrInfo *a = C3D_GetAttrInfo();
+                AttrInfo_Init(a);
+                AttrInfo_AddLoader(a, 0, GPU_FLOAT, 3);
+                AttrInfo_AddLoader(a, 1, GPU_FLOAT, 2);
+                AttrInfo_AddLoader(a, 2, GPU_UNSIGNED_BYTE, 4);
+                C3D_BufInfo *b = C3D_GetBufInfo();
+                BufInfo_Init(b);
+                BufInfo_Add(b, heldVbo, sizeof(Vtx), 3, 0x210);
+                C3D_TexBind(0, &tex);
+                C3D_TexEnv *e = C3D_GetTexEnv(0);
+                C3D_TexEnvInit(e);
+                C3D_TexEnvSrc(e, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(e, C3D_Both, GPU_MODULATE);
+                C3D_FVUnifSet(GPU_VERTEX_SHADER, skyLoc, (0.34f + 0.66f * day) * lr, (0.3f + 0.66f * day) * lg,
+                              (0.45f + 0.47f * day) * lb, 1);
+                float toMouth = eating > 0 ? (eating < 0.25f ? eating * 4 : 1) : 0; // food moves in and bobs
+                float chew = eating > 0 ? 0.05f * sinf(eating * 25) : 0;
+                C3D_Mtx handMtx, handMvp;
+                Mtx_Identity(&handMtx);
+                Mtx_Translate(&handMtx, 0.68f - 0.23f * reach - 0.5f * toMouth, -0.26f + 0.09f * reach - 0.08f * toMouth + chew, -1.2f, true);
+                Mtx_RotateX(&handMtx, 0.3f - 0.6f * reach, true);
+                Mtx_RotateY(&handMtx, hand >= 0 ? 0.35f : 0.7f, true); // flat items face you more
+                Mtx_Scale(&handMtx, 0.34f, 0.34f, 0.34f);
+                Mtx_Multiply(&handMvp, &proj, &handMtx);
+                C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, loc, &handMvp);
+                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+                C3D_DepthMap(true, -0.05f, 0.95f); // always in front of the world, so walls don't cut into it
+                C3D_AlphaTest(true, GPU_GREATER, 127);
+                C3D_DrawArrays(GPU_TRIANGLES, 0, heldVerts);
+                C3D_DepthMap(true, -1.0f, 0.0f);
+                C3D_AlphaTest(false, GPU_ALWAYS, 0);
+                C2D_Prepare(); // back to 2D
+                C2D_SceneBegin(top);
+                C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_ALL);
+            }
+            for (int i = 0; eating > 0.25f && i < 8; i++) { // crumbs
+                float fall = fmodf(eating * 2.2f + i * 0.13f, 1.0f);
+                C2D_DrawRectSolid(232 + (i - 4) * 9 * (0.4f + fall), 170 + fall * fall * 70, 0, 3, 3,
+                                  C2D_Color32(214, 156, 82, 255));
+            }
+        }
+        bool roof = false; // no rain indoors
+        for (int up = (int)floorf(eye[1]) + 1; up < H && !roof; up++)
+            roof = isCube(get((int)floorf(eye[0]), up, (int)floorf(eye[2])));
+        for (int i = 0; weather && !roof && i < (weather == 2 ? 90 : 45); i++) { // raindrops
+            float px = fmodf(i * 83 - sec * (weather == 2 ? 120 : 30) + 120000, 400);
+            float py = fmodf(i * 57 + sec * (260 + i % 5 * 25), 240);
+            C2D_DrawRectSolid(px, py, 0, 1, weather == 2 ? 14 : 9, C2D_Color32(180, 205, 245, 170));
+        }
+        if (flash > 0) C2D_DrawRectSolid(0, 0, 0, 400, 240, C2D_Color32(255, 255, 255, (u8)(flash * 180)));
+        if (showCoords) {
+            char where[48];
+            snprintf(where, sizeof(where), "X %d  Y %d  Z %d", (int)p[0], (int)p[1], (int)p[2]);
+            C2D_Text t;
+            C2D_TextBufClear(tb);
+            C2D_TextParse(&t, tb, where);
+            C2D_DrawText(&t, C2D_WithColor, 6, 222, 0, 0.45f, 0.45f, C2D_Color32(255, 255, 255, 255));
+        }
+        for (int i = 0; particles && !tropical && !weather && i < 14; i++) { // falling petals
+            float px = fmodf(i * 73 + sec * 9 + sinf(sec * 2 + i) * 12 + 400, 400);
+            float py = fmodf(i * 47 + sec * (16 + i % 4 * 4), 240);
+            C2D_DrawRectSolid(px, py, 0, 3, 3, C2D_Color32(255, 185, 215, 220));
+        }
+        if (redFlash > 0) C2D_DrawRectSolid(0, 0, 0, 400, 240, C2D_Color32(220, 20, 20, (u8)(redFlash * 110)));
+        if (viewMode != 2) C2D_DrawRectSolid(196, 119, 0, 8, 2, C2D_Color32(255, 255, 255, 255));
+        if (viewMode != 2) C2D_DrawRectSolid(199, 116, 0, 2, 8, C2D_Color32(255, 255, 255, 255));
+
+        if (invOpen) { // cottage inventory: your tools, you in your skin, materials and everything you carry
+            static const short ivy[][7] = {
+                {69, 119, 4, 1, 140, 160, 90}, {70, 117, 2, 2, 118, 142, 70}, {69, 208, 4, 1, 140, 160, 90}, {70, 206, 2, 2, 118, 142, 70},
+                {73, 119, 4, 1, 140, 160, 90}, {74, 120, 2, 2, 118, 142, 70}, {73, 208, 4, 1, 140, 160, 90}, {74, 206, 2, 2, 118, 142, 70},
+                {77, 119, 4, 1, 140, 160, 90}, {78, 120, 2, 2, 118, 142, 70}, {77, 208, 4, 1, 140, 160, 90}, {78, 206, 2, 2, 118, 142, 70},
+                {81, 119, 4, 1, 140, 160, 90}, {82, 120, 2, 2, 118, 142, 70}, {81, 208, 4, 1, 140, 160, 90}, {82, 209, 2, 2, 118, 142, 70},
+                {85, 119, 4, 1, 140, 160, 90}, {86, 117, 2, 2, 118, 142, 70}, {85, 208, 4, 1, 140, 160, 90}, {86, 206, 2, 2, 118, 142, 70},
+                {89, 119, 4, 1, 140, 160, 90}, {90, 120, 2, 2, 118, 142, 70}, {89, 208, 4, 1, 140, 160, 90}, {90, 206, 2, 2, 118, 142, 70},
+                {90, 207, 2, 3, 186, 140, 190}, {93, 119, 4, 1, 140, 160, 90}, {94, 117, 2, 2, 118, 142, 70}, {93, 208, 4, 1, 140, 160, 90},
+                {94, 206, 2, 2, 118, 142, 70}, {97, 119, 4, 1, 140, 160, 90}, {98, 120, 2, 2, 118, 142, 70}, {97, 208, 4, 1, 140, 160, 90},
+                {98, 209, 2, 2, 118, 142, 70}, {101, 119, 4, 1, 140, 160, 90}, {102, 120, 2, 2, 118, 142, 70}, {101, 208, 4, 1, 140, 160, 90},
+                {102, 209, 2, 2, 118, 142, 70}, {105, 119, 4, 1, 140, 160, 90}, {106, 117, 2, 2, 118, 142, 70}, {105, 208, 4, 1, 140, 160, 90},
+                {106, 206, 2, 2, 118, 142, 70}, {106, 207, 2, 3, 186, 140, 190}, {109, 119, 4, 1, 140, 160, 90}, {110, 120, 2, 2, 118, 142, 70},
+                {109, 208, 4, 1, 140, 160, 90}, {110, 209, 2, 2, 118, 142, 70}, {113, 119, 4, 1, 140, 160, 90}, {114, 120, 2, 2, 118, 142, 70},
+                {113, 208, 4, 1, 140, 160, 90}, {114, 209, 2, 2, 118, 142, 70}, {117, 119, 4, 1, 140, 160, 90}, {118, 120, 2, 2, 118, 142, 70},
+                {117, 208, 4, 1, 140, 160, 90}, {118, 209, 2, 2, 118, 142, 70}, {121, 119, 4, 1, 140, 160, 90}, {122, 117, 2, 2, 118, 142, 70},
+                {121, 208, 4, 1, 140, 160, 90}, {122, 206, 2, 2, 118, 142, 70}, {125, 119, 4, 1, 140, 160, 90}, {126, 120, 2, 2, 118, 142, 70},
+                {125, 208, 4, 1, 140, 160, 90}, {126, 206, 2, 2, 118, 142, 70}, {129, 119, 4, 1, 140, 160, 90}, {130, 117, 2, 2, 118, 142, 70},
+                {129, 208, 4, 1, 140, 160, 90}, {130, 209, 2, 2, 118, 142, 70}, {133, 119, 4, 1, 140, 160, 90}, {134, 117, 2, 2, 118, 142, 70},
+                {133, 208, 4, 1, 140, 160, 90}, {134, 209, 2, 2, 118, 142, 70}, {134, 207, 2, 3, 186, 140, 190}, {137, 119, 4, 1, 140, 160, 90},
+                {138, 117, 2, 2, 118, 142, 70}, {137, 208, 4, 1, 140, 160, 90}, {138, 206, 2, 2, 118, 142, 70}, {138, 207, 2, 3, 186, 140, 190},
+                {141, 119, 4, 1, 140, 160, 90}, {142, 120, 2, 2, 118, 142, 70}, {141, 208, 4, 1, 140, 160, 90}, {142, 206, 2, 2, 118, 142, 70},
+                {142, 207, 2, 3, 186, 140, 190}, {145, 119, 4, 1, 140, 160, 90}, {146, 117, 2, 2, 118, 142, 70}, {145, 208, 4, 1, 140, 160, 90},
+                {146, 209, 2, 2, 118, 142, 70}, {149, 119, 4, 1, 140, 160, 90}, {150, 120, 2, 2, 118, 142, 70}, {149, 208, 4, 1, 140, 160, 90},
+                {150, 206, 2, 2, 118, 142, 70}, {153, 119, 4, 1, 140, 160, 90}, {154, 117, 2, 2, 118, 142, 70}, {154, 118, 2, 3, 186, 140, 190},
+                {153, 208, 4, 1, 140, 160, 90}, {154, 206, 2, 2, 118, 142, 70}, {157, 119, 4, 1, 140, 160, 90}, {158, 120, 2, 2, 118, 142, 70},
+                {157, 208, 4, 1, 140, 160, 90}, {158, 209, 2, 2, 118, 142, 70}, {158, 207, 2, 3, 186, 140, 190}, {161, 119, 4, 1, 140, 160, 90},
+                {162, 117, 2, 2, 118, 142, 70}, {161, 208, 4, 1, 140, 160, 90}, {162, 209, 2, 2, 118, 142, 70}, {165, 119, 4, 1, 140, 160, 90},
+                {166, 117, 2, 2, 118, 142, 70}, {165, 208, 4, 1, 140, 160, 90}, {166, 209, 2, 2, 118, 142, 70}, {169, 119, 4, 1, 140, 160, 90},
+                {170, 120, 2, 2, 118, 142, 70}, {169, 208, 4, 1, 140, 160, 90}, {170, 206, 2, 2, 118, 142, 70}, {173, 119, 4, 1, 140, 160, 90},
+                {174, 120, 2, 2, 118, 142, 70}, {173, 208, 4, 1, 140, 160, 90}, {174, 206, 2, 2, 118, 142, 70}, {177, 119, 4, 1, 140, 160, 90},
+                {178, 120, 2, 2, 118, 142, 70}, {177, 208, 4, 1, 140, 160, 90}, {178, 209, 2, 2, 118, 142, 70}, {181, 119, 4, 1, 140, 160, 90},
+                {182, 117, 2, 2, 118, 142, 70}, {181, 208, 4, 1, 140, 160, 90}, {182, 209, 2, 2, 118, 142, 70}, {182, 207, 2, 3, 186, 140, 190},
+                {185, 119, 4, 1, 140, 160, 90}, {186, 117, 2, 2, 118, 142, 70}, {186, 118, 2, 3, 186, 140, 190}, {185, 208, 4, 1, 140, 160, 90},
+                {186, 209, 2, 2, 118, 142, 70}, {189, 119, 4, 1, 140, 160, 90}, {190, 120, 2, 2, 118, 142, 70}, {189, 208, 4, 1, 140, 160, 90},
+                {190, 209, 2, 2, 118, 142, 70}, {193, 119, 4, 1, 140, 160, 90}, {194, 117, 2, 2, 118, 142, 70}, {193, 208, 4, 1, 140, 160, 90},
+                {194, 206, 2, 2, 118, 142, 70}, {197, 119, 4, 1, 140, 160, 90}, {198, 120, 2, 2, 118, 142, 70}, {197, 208, 4, 1, 140, 160, 90},
+                {198, 209, 2, 2, 118, 142, 70}, {201, 119, 4, 1, 140, 160, 90}, {202, 120, 2, 2, 118, 142, 70}, {202, 118, 2, 3, 186, 140, 190},
+                {201, 208, 4, 1, 140, 160, 90}, {202, 206, 2, 2, 118, 142, 70}, {205, 119, 4, 1, 140, 160, 90}, {206, 120, 2, 2, 118, 142, 70},
+                {205, 208, 4, 1, 140, 160, 90}, {206, 209, 2, 2, 118, 142, 70}, {209, 119, 4, 1, 140, 160, 90}, {210, 120, 2, 2, 118, 142, 70},
+                {210, 118, 2, 3, 186, 140, 190}, {209, 208, 4, 1, 140, 160, 90}, {210, 206, 2, 2, 118, 142, 70}, {213, 119, 4, 1, 140, 160, 90},
+                {214, 117, 2, 2, 118, 142, 70}, {213, 208, 4, 1, 140, 160, 90}, {214, 206, 2, 2, 118, 142, 70}, {217, 119, 4, 1, 140, 160, 90},
+                {218, 120, 2, 2, 118, 142, 70}, {217, 208, 4, 1, 140, 160, 90}, {218, 206, 2, 2, 118, 142, 70}, {221, 119, 4, 1, 140, 160, 90},
+                {222, 117, 2, 2, 118, 142, 70}, {222, 118, 2, 3, 186, 140, 190}, {221, 208, 4, 1, 140, 160, 90}, {222, 209, 2, 2, 118, 142, 70},
+                {225, 119, 4, 1, 140, 160, 90}, {226, 117, 2, 2, 118, 142, 70}, {225, 208, 4, 1, 140, 160, 90}, {226, 206, 2, 2, 118, 142, 70},
+                {226, 207, 2, 3, 186, 140, 190}, {229, 119, 4, 1, 140, 160, 90}, {230, 117, 2, 2, 118, 142, 70}, {229, 208, 4, 1, 140, 160, 90},
+                {230, 209, 2, 2, 118, 142, 70}, {233, 119, 4, 1, 140, 160, 90}, {234, 117, 2, 2, 118, 142, 70}, {234, 118, 2, 3, 186, 140, 190},
+                {233, 208, 4, 1, 140, 160, 90}, {234, 206, 2, 2, 118, 142, 70}, {237, 119, 4, 1, 140, 160, 90}, {238, 117, 2, 2, 118, 142, 70},
+                {237, 208, 4, 1, 140, 160, 90}, {238, 209, 2, 2, 118, 142, 70}, {241, 119, 4, 1, 140, 160, 90}, {242, 117, 2, 2, 118, 142, 70},
+                {241, 208, 4, 1, 140, 160, 90}, {242, 209, 2, 2, 118, 142, 70}, {245, 119, 4, 1, 140, 160, 90}, {246, 120, 2, 2, 118, 142, 70},
+                {245, 208, 4, 1, 140, 160, 90}, {246, 209, 2, 2, 118, 142, 70}, {249, 119, 4, 1, 140, 160, 90}, {250, 120, 2, 2, 118, 142, 70},
+                {249, 208, 4, 1, 140, 160, 90}, {250, 209, 2, 2, 118, 142, 70}, {250, 207, 2, 3, 186, 140, 190}, {253, 119, 4, 1, 140, 160, 90},
+                {254, 120, 2, 2, 118, 142, 70}, {254, 118, 2, 3, 186, 140, 190}, {253, 208, 4, 1, 140, 160, 90}, {254, 206, 2, 2, 118, 142, 70},
+                {257, 119, 4, 1, 140, 160, 90}, {258, 120, 2, 2, 118, 142, 70}, {257, 208, 4, 1, 140, 160, 90}, {258, 206, 2, 2, 118, 142, 70},
+                {258, 207, 2, 3, 186, 140, 190}, {261, 119, 4, 1, 140, 160, 90}, {262, 120, 2, 2, 118, 142, 70}, {261, 208, 4, 1, 140, 160, 90},
+                {262, 209, 2, 2, 118, 142, 70}, {265, 119, 4, 1, 140, 160, 90}, {266, 117, 2, 2, 118, 142, 70}, {265, 208, 4, 1, 140, 160, 90},
+                {266, 209, 2, 2, 118, 142, 70}, {266, 207, 2, 3, 186, 140, 190}, {269, 119, 4, 1, 140, 160, 90}, {270, 117, 2, 2, 118, 142, 70},
+                {270, 118, 2, 3, 186, 140, 190}, {269, 208, 4, 1, 140, 160, 90}, {270, 206, 2, 2, 118, 142, 70}, {273, 119, 4, 1, 140, 160, 90},
+                {274, 120, 2, 2, 118, 142, 70}, {273, 208, 4, 1, 140, 160, 90}, {274, 206, 2, 2, 118, 142, 70}, {277, 119, 4, 1, 140, 160, 90},
+                {278, 117, 2, 2, 118, 142, 70}, {278, 118, 2, 3, 186, 140, 190}, {277, 208, 4, 1, 140, 160, 90}, {278, 209, 2, 2, 118, 142, 70},
+                {281, 119, 4, 1, 140, 160, 90}, {282, 117, 2, 2, 118, 142, 70}, {281, 208, 4, 1, 140, 160, 90}, {282, 209, 2, 2, 118, 142, 70},
+                {282, 207, 2, 3, 186, 140, 190}, {285, 119, 4, 1, 140, 160, 90}, {286, 117, 2, 2, 118, 142, 70}, {285, 208, 4, 1, 140, 160, 90},
+                {286, 209, 2, 2, 118, 142, 70}, {289, 119, 4, 1, 140, 160, 90}, {290, 120, 2, 2, 118, 142, 70}, {289, 208, 4, 1, 140, 160, 90},
+                {290, 206, 2, 2, 118, 142, 70}, {293, 119, 4, 1, 140, 160, 90}, {294, 117, 2, 2, 118, 142, 70}, {294, 118, 2, 3, 186, 140, 190},
+                {293, 208, 4, 1, 140, 160, 90}, {294, 206, 2, 2, 118, 142, 70}, {294, 207, 2, 3, 186, 140, 190}, {297, 119, 4, 1, 140, 160, 90},
+                {298, 120, 2, 2, 118, 142, 70}, {297, 208, 4, 1, 140, 160, 90}, {298, 206, 2, 2, 118, 142, 70}, {301, 119, 4, 1, 140, 160, 90},
+                {302, 117, 2, 2, 118, 142, 70}, {301, 208, 4, 1, 140, 160, 90}, {302, 209, 2, 2, 118, 142, 70}, {302, 207, 2, 3, 186, 140, 190},
+                {305, 119, 4, 1, 140, 160, 90}, {306, 120, 2, 2, 118, 142, 70}, {305, 208, 4, 1, 140, 160, 90}, {306, 209, 2, 2, 118, 142, 70},
+                {306, 207, 2, 3, 186, 140, 190}, {309, 119, 4, 1, 140, 160, 90}, {310, 120, 2, 2, 118, 142, 70}, {309, 208, 4, 1, 140, 160, 90},
+                {310, 206, 2, 2, 118, 142, 70}, {313, 119, 4, 1, 140, 160, 90}, {314, 117, 2, 2, 118, 142, 70}, {314, 118, 2, 3, 186, 140, 190},
+                {313, 208, 4, 1, 140, 160, 90}, {314, 206, 2, 2, 118, 142, 70}, {314, 207, 2, 3, 186, 140, 190}, {317, 119, 4, 1, 140, 160, 90},
+                {318, 117, 2, 2, 118, 142, 70}, {317, 208, 4, 1, 140, 160, 90}, {318, 206, 2, 2, 118, 142, 70}, {321, 119, 4, 1, 140, 160, 90},
+                {322, 120, 2, 2, 118, 142, 70}, {321, 208, 4, 1, 140, 160, 90}, {322, 209, 2, 2, 118, 142, 70}, {322, 207, 2, 3, 186, 140, 190},
+                {325, 119, 4, 1, 140, 160, 90}, {326, 120, 2, 2, 118, 142, 70}, {325, 208, 4, 1, 140, 160, 90}, {326, 209, 2, 2, 118, 142, 70},
+                {69, 119, 1, 4, 140, 160, 90}, {67, 120, 2, 2, 118, 142, 70}, {329, 119, 1, 4, 140, 160, 90}, {330, 120, 2, 2, 118, 142, 70},
+                {330, 118, 2, 3, 186, 140, 190}, {69, 123, 1, 4, 140, 160, 90}, {67, 124, 2, 2, 118, 142, 70}, {329, 123, 1, 4, 140, 160, 90},
+                {330, 124, 2, 2, 118, 142, 70}, {69, 127, 1, 4, 140, 160, 90}, {67, 128, 2, 2, 118, 142, 70}, {70, 126, 2, 3, 186, 140, 190},
+                {329, 127, 1, 4, 140, 160, 90}, {330, 128, 2, 2, 118, 142, 70}, {69, 131, 1, 4, 140, 160, 90}, {70, 132, 2, 2, 118, 142, 70},
+                {329, 131, 1, 4, 140, 160, 90}, {327, 132, 2, 2, 118, 142, 70}, {69, 135, 1, 4, 140, 160, 90}, {70, 136, 2, 2, 118, 142, 70},
+                {70, 134, 2, 3, 186, 140, 190}, {329, 135, 1, 4, 140, 160, 90}, {330, 136, 2, 2, 118, 142, 70}, {69, 139, 1, 4, 140, 160, 90},
+                {70, 140, 2, 2, 118, 142, 70}, {329, 139, 1, 4, 140, 160, 90}, {330, 140, 2, 2, 118, 142, 70}, {69, 143, 1, 4, 140, 160, 90},
+                {67, 144, 2, 2, 118, 142, 70}, {329, 143, 1, 4, 140, 160, 90}, {330, 144, 2, 2, 118, 142, 70}, {69, 147, 1, 4, 140, 160, 90},
+                {67, 148, 2, 2, 118, 142, 70}, {329, 147, 1, 4, 140, 160, 90}, {327, 148, 2, 2, 118, 142, 70}, {69, 151, 1, 4, 140, 160, 90},
+                {67, 152, 2, 2, 118, 142, 70}, {329, 151, 1, 4, 140, 160, 90}, {330, 152, 2, 2, 118, 142, 70}, {69, 155, 1, 4, 140, 160, 90},
+                {70, 156, 2, 2, 118, 142, 70}, {70, 154, 2, 3, 186, 140, 190}, {329, 155, 1, 4, 140, 160, 90}, {327, 156, 2, 2, 118, 142, 70},
+                {69, 159, 1, 4, 140, 160, 90}, {70, 160, 2, 2, 118, 142, 70}, {329, 159, 1, 4, 140, 160, 90}, {330, 160, 2, 2, 118, 142, 70},
+                {69, 163, 1, 4, 140, 160, 90}, {67, 164, 2, 2, 118, 142, 70}, {329, 163, 1, 4, 140, 160, 90}, {327, 164, 2, 2, 118, 142, 70},
+                {69, 167, 1, 4, 140, 160, 90}, {67, 168, 2, 2, 118, 142, 70}, {329, 167, 1, 4, 140, 160, 90}, {327, 168, 2, 2, 118, 142, 70},
+                {69, 171, 1, 4, 140, 160, 90}, {67, 172, 2, 2, 118, 142, 70}, {329, 171, 1, 4, 140, 160, 90}, {330, 172, 2, 2, 118, 142, 70},
+                {330, 170, 2, 3, 186, 140, 190}, {69, 175, 1, 4, 140, 160, 90}, {67, 176, 2, 2, 118, 142, 70}, {329, 175, 1, 4, 140, 160, 90},
+                {327, 176, 2, 2, 118, 142, 70}, {330, 174, 2, 3, 186, 140, 190}, {69, 179, 1, 4, 140, 160, 90}, {67, 180, 2, 2, 118, 142, 70},
+                {329, 179, 1, 4, 140, 160, 90}, {330, 180, 2, 2, 118, 142, 70}, {69, 183, 1, 4, 140, 160, 90}, {67, 184, 2, 2, 118, 142, 70},
+                {70, 182, 2, 3, 186, 140, 190}, {329, 183, 1, 4, 140, 160, 90}, {327, 184, 2, 2, 118, 142, 70}, {330, 182, 2, 3, 186, 140, 190},
+                {69, 187, 1, 4, 140, 160, 90}, {67, 188, 2, 2, 118, 142, 70}, {329, 187, 1, 4, 140, 160, 90}, {327, 188, 2, 2, 118, 142, 70},
+                {69, 191, 1, 4, 140, 160, 90}, {67, 192, 2, 2, 118, 142, 70}, {329, 191, 1, 4, 140, 160, 90}, {327, 192, 2, 2, 118, 142, 70},
+                {69, 195, 1, 4, 140, 160, 90}, {67, 196, 2, 2, 118, 142, 70}, {329, 195, 1, 4, 140, 160, 90}, {330, 196, 2, 2, 118, 142, 70},
+                {69, 199, 1, 4, 140, 160, 90}, {70, 200, 2, 2, 118, 142, 70}, {329, 199, 1, 4, 140, 160, 90}, {330, 200, 2, 2, 118, 142, 70},
+                {69, 203, 1, 4, 140, 160, 90}, {70, 204, 2, 2, 118, 142, 70}, {329, 203, 1, 4, 140, 160, 90}, {330, 204, 2, 2, 118, 142, 70},
+                {69, 207, 1, 4, 140, 160, 90}, {67, 208, 2, 2, 118, 142, 70}, {329, 207, 1, 4, 140, 160, 90}, {330, 208, 2, 2, 118, 142, 70},
+                {330, 206, 2, 3, 186, 140, 190}, {52, 3, 4, 1, 140, 160, 90}, {53, 4, 2, 2, 118, 142, 70}, {52, 233, 4, 1, 140, 160, 90},
+                {53, 231, 2, 2, 118, 142, 70}, {53, 232, 2, 3, 186, 140, 190}, {56, 3, 4, 1, 140, 160, 90}, {57, 4, 2, 2, 118, 142, 70},
+                {56, 233, 4, 1, 140, 160, 90}, {57, 234, 2, 2, 118, 142, 70}, {60, 3, 4, 1, 140, 160, 90}, {61, 1, 2, 2, 118, 142, 70},
+                {61, 2, 2, 3, 186, 140, 190}, {60, 233, 4, 1, 140, 160, 90}, {61, 231, 2, 2, 118, 142, 70}, {61, 232, 2, 3, 186, 140, 190},
+                {64, 3, 4, 1, 140, 160, 90}, {65, 4, 2, 2, 118, 142, 70}, {64, 233, 4, 1, 140, 160, 90}, {65, 234, 2, 2, 118, 142, 70},
+                {68, 3, 4, 1, 140, 160, 90}, {69, 4, 2, 2, 118, 142, 70}, {68, 233, 4, 1, 140, 160, 90}, {69, 234, 2, 2, 118, 142, 70},
+                {72, 3, 4, 1, 140, 160, 90}, {73, 4, 2, 2, 118, 142, 70}, {73, 2, 2, 3, 186, 140, 190}, {72, 233, 4, 1, 140, 160, 90},
+                {73, 234, 2, 2, 118, 142, 70}, {76, 3, 4, 1, 140, 160, 90}, {77, 1, 2, 2, 118, 142, 70}, {77, 2, 2, 3, 186, 140, 190},
+                {76, 233, 4, 1, 140, 160, 90}, {77, 234, 2, 2, 118, 142, 70}, {80, 3, 4, 1, 140, 160, 90}, {81, 4, 2, 2, 118, 142, 70},
+                {80, 233, 4, 1, 140, 160, 90}, {81, 231, 2, 2, 118, 142, 70}, {84, 3, 4, 1, 140, 160, 90}, {85, 4, 2, 2, 118, 142, 70},
+                {84, 233, 4, 1, 140, 160, 90}, {85, 231, 2, 2, 118, 142, 70}, {88, 3, 4, 1, 140, 160, 90}, {89, 1, 2, 2, 118, 142, 70},
+                {88, 233, 4, 1, 140, 160, 90}, {89, 231, 2, 2, 118, 142, 70}, {92, 3, 4, 1, 140, 160, 90}, {93, 4, 2, 2, 118, 142, 70},
+                {92, 233, 4, 1, 140, 160, 90}, {93, 231, 2, 2, 118, 142, 70}, {96, 3, 4, 1, 140, 160, 90}, {97, 1, 2, 2, 118, 142, 70},
+                {96, 233, 4, 1, 140, 160, 90}, {97, 231, 2, 2, 118, 142, 70}, {100, 3, 4, 1, 140, 160, 90}, {101, 4, 2, 2, 118, 142, 70},
+                {100, 233, 4, 1, 140, 160, 90}, {101, 231, 2, 2, 118, 142, 70}, {104, 3, 4, 1, 140, 160, 90}, {105, 1, 2, 2, 118, 142, 70},
+                {104, 233, 4, 1, 140, 160, 90}, {105, 231, 2, 2, 118, 142, 70}, {108, 3, 4, 1, 140, 160, 90}, {109, 4, 2, 2, 118, 142, 70},
+                {109, 2, 2, 3, 186, 140, 190}, {108, 233, 4, 1, 140, 160, 90}, {109, 231, 2, 2, 118, 142, 70}, {112, 3, 4, 1, 140, 160, 90},
+                {113, 4, 2, 2, 118, 142, 70}, {113, 2, 2, 3, 186, 140, 190}, {112, 233, 4, 1, 140, 160, 90}, {113, 231, 2, 2, 118, 142, 70},
+                {113, 232, 2, 3, 186, 140, 190}, {116, 3, 4, 1, 140, 160, 90}, {117, 4, 2, 2, 118, 142, 70}, {116, 233, 4, 1, 140, 160, 90},
+                {117, 234, 2, 2, 118, 142, 70}, {117, 232, 2, 3, 186, 140, 190}, {120, 3, 4, 1, 140, 160, 90}, {121, 4, 2, 2, 118, 142, 70},
+                {120, 233, 4, 1, 140, 160, 90}, {121, 234, 2, 2, 118, 142, 70}, {121, 232, 2, 3, 186, 140, 190}, {124, 3, 4, 1, 140, 160, 90},
+                {125, 4, 2, 2, 118, 142, 70}, {124, 233, 4, 1, 140, 160, 90}, {125, 234, 2, 2, 118, 142, 70}, {128, 3, 4, 1, 140, 160, 90},
+                {129, 1, 2, 2, 118, 142, 70}, {128, 233, 4, 1, 140, 160, 90}, {129, 234, 2, 2, 118, 142, 70}, {132, 3, 4, 1, 140, 160, 90},
+                {133, 4, 2, 2, 118, 142, 70}, {133, 2, 2, 3, 186, 140, 190}, {132, 233, 4, 1, 140, 160, 90}, {133, 234, 2, 2, 118, 142, 70},
+                {133, 232, 2, 3, 186, 140, 190}, {136, 3, 4, 1, 140, 160, 90}, {137, 4, 2, 2, 118, 142, 70}, {137, 2, 2, 3, 186, 140, 190},
+                {136, 233, 4, 1, 140, 160, 90}, {137, 234, 2, 2, 118, 142, 70}, {137, 232, 2, 3, 186, 140, 190}, {140, 3, 4, 1, 140, 160, 90},
+                {141, 4, 2, 2, 118, 142, 70}, {140, 233, 4, 1, 140, 160, 90}, {141, 234, 2, 2, 118, 142, 70}, {144, 3, 4, 1, 140, 160, 90},
+                {145, 4, 2, 2, 118, 142, 70}, {144, 233, 4, 1, 140, 160, 90}, {145, 234, 2, 2, 118, 142, 70}, {145, 232, 2, 3, 186, 140, 190},
+                {148, 3, 4, 1, 140, 160, 90}, {149, 4, 2, 2, 118, 142, 70}, {148, 233, 4, 1, 140, 160, 90}, {149, 231, 2, 2, 118, 142, 70},
+                {152, 3, 4, 1, 140, 160, 90}, {153, 4, 2, 2, 118, 142, 70}, {153, 2, 2, 3, 186, 140, 190}, {152, 233, 4, 1, 140, 160, 90},
+                {153, 234, 2, 2, 118, 142, 70}, {156, 3, 4, 1, 140, 160, 90}, {157, 1, 2, 2, 118, 142, 70}, {156, 233, 4, 1, 140, 160, 90},
+                {157, 231, 2, 2, 118, 142, 70}, {157, 232, 2, 3, 186, 140, 190}, {160, 3, 4, 1, 140, 160, 90}, {161, 4, 2, 2, 118, 142, 70},
+                {161, 2, 2, 3, 186, 140, 190}, {160, 233, 4, 1, 140, 160, 90}, {161, 231, 2, 2, 118, 142, 70}, {164, 3, 4, 1, 140, 160, 90},
+                {165, 4, 2, 2, 118, 142, 70}, {164, 233, 4, 1, 140, 160, 90}, {165, 231, 2, 2, 118, 142, 70}, {168, 3, 4, 1, 140, 160, 90},
+                {169, 4, 2, 2, 118, 142, 70}, {168, 233, 4, 1, 140, 160, 90}, {169, 231, 2, 2, 118, 142, 70}, {169, 232, 2, 3, 186, 140, 190},
+                {172, 3, 4, 1, 140, 160, 90}, {173, 1, 2, 2, 118, 142, 70}, {172, 233, 4, 1, 140, 160, 90}, {173, 234, 2, 2, 118, 142, 70},
+                {176, 3, 4, 1, 140, 160, 90}, {177, 4, 2, 2, 118, 142, 70}, {176, 233, 4, 1, 140, 160, 90}, {177, 231, 2, 2, 118, 142, 70},
+                {180, 3, 4, 1, 140, 160, 90}, {181, 1, 2, 2, 118, 142, 70}, {180, 233, 4, 1, 140, 160, 90}, {181, 234, 2, 2, 118, 142, 70},
+                {184, 3, 4, 1, 140, 160, 90}, {185, 4, 2, 2, 118, 142, 70}, {184, 233, 4, 1, 140, 160, 90}, {185, 234, 2, 2, 118, 142, 70},
+                {188, 3, 4, 1, 140, 160, 90}, {189, 1, 2, 2, 118, 142, 70}, {188, 233, 4, 1, 140, 160, 90}, {189, 231, 2, 2, 118, 142, 70},
+                {189, 232, 2, 3, 186, 140, 190}, {192, 3, 4, 1, 140, 160, 90}, {193, 1, 2, 2, 118, 142, 70}, {192, 233, 4, 1, 140, 160, 90},
+                {193, 231, 2, 2, 118, 142, 70}, {196, 3, 4, 1, 140, 160, 90}, {197, 1, 2, 2, 118, 142, 70}, {196, 233, 4, 1, 140, 160, 90},
+                {197, 234, 2, 2, 118, 142, 70}, {200, 3, 4, 1, 140, 160, 90}, {201, 1, 2, 2, 118, 142, 70}, {200, 233, 4, 1, 140, 160, 90},
+                {201, 231, 2, 2, 118, 142, 70}, {204, 3, 4, 1, 140, 160, 90}, {205, 1, 2, 2, 118, 142, 70}, {204, 233, 4, 1, 140, 160, 90},
+                {205, 231, 2, 2, 118, 142, 70}, {208, 3, 4, 1, 140, 160, 90}, {209, 1, 2, 2, 118, 142, 70}, {208, 233, 4, 1, 140, 160, 90},
+                {209, 234, 2, 2, 118, 142, 70}, {212, 3, 4, 1, 140, 160, 90}, {213, 1, 2, 2, 118, 142, 70}, {212, 233, 4, 1, 140, 160, 90},
+                {213, 234, 2, 2, 118, 142, 70}, {216, 3, 4, 1, 140, 160, 90}, {217, 4, 2, 2, 118, 142, 70}, {216, 233, 4, 1, 140, 160, 90},
+                {217, 234, 2, 2, 118, 142, 70}, {220, 3, 4, 1, 140, 160, 90}, {221, 4, 2, 2, 118, 142, 70}, {220, 233, 4, 1, 140, 160, 90},
+                {221, 234, 2, 2, 118, 142, 70}, {221, 232, 2, 3, 186, 140, 190}, {224, 3, 4, 1, 140, 160, 90}, {225, 1, 2, 2, 118, 142, 70},
+                {224, 233, 4, 1, 140, 160, 90}, {225, 231, 2, 2, 118, 142, 70}, {225, 232, 2, 3, 186, 140, 190}, {228, 3, 4, 1, 140, 160, 90},
+                {229, 1, 2, 2, 118, 142, 70}, {228, 233, 4, 1, 140, 160, 90}, {229, 234, 2, 2, 118, 142, 70}, {232, 3, 4, 1, 140, 160, 90},
+                {233, 1, 2, 2, 118, 142, 70}, {233, 2, 2, 3, 186, 140, 190}, {232, 233, 4, 1, 140, 160, 90}, {233, 234, 2, 2, 118, 142, 70},
+                {233, 232, 2, 3, 186, 140, 190}, {236, 3, 4, 1, 140, 160, 90}, {237, 4, 2, 2, 118, 142, 70}, {236, 233, 4, 1, 140, 160, 90},
+                {237, 231, 2, 2, 118, 142, 70}, {237, 232, 2, 3, 186, 140, 190}, {240, 3, 4, 1, 140, 160, 90}, {241, 1, 2, 2, 118, 142, 70},
+                {240, 233, 4, 1, 140, 160, 90}, {241, 231, 2, 2, 118, 142, 70}, {241, 232, 2, 3, 186, 140, 190}, {244, 3, 4, 1, 140, 160, 90},
+                {245, 1, 2, 2, 118, 142, 70}, {244, 233, 4, 1, 140, 160, 90}, {245, 234, 2, 2, 118, 142, 70}, {248, 3, 4, 1, 140, 160, 90},
+                {249, 4, 2, 2, 118, 142, 70}, {248, 233, 4, 1, 140, 160, 90}, {249, 234, 2, 2, 118, 142, 70}, {252, 3, 4, 1, 140, 160, 90},
+                {253, 1, 2, 2, 118, 142, 70}, {253, 2, 2, 3, 186, 140, 190}, {252, 233, 4, 1, 140, 160, 90}, {253, 231, 2, 2, 118, 142, 70},
+                {256, 3, 4, 1, 140, 160, 90}, {257, 4, 2, 2, 118, 142, 70}, {256, 233, 4, 1, 140, 160, 90}, {257, 231, 2, 2, 118, 142, 70},
+                {260, 3, 4, 1, 140, 160, 90}, {261, 1, 2, 2, 118, 142, 70}, {260, 233, 4, 1, 140, 160, 90}, {261, 231, 2, 2, 118, 142, 70},
+                {264, 3, 4, 1, 140, 160, 90}, {265, 1, 2, 2, 118, 142, 70}, {264, 233, 4, 1, 140, 160, 90}, {265, 234, 2, 2, 118, 142, 70},
+                {265, 232, 2, 3, 186, 140, 190}, {268, 3, 4, 1, 140, 160, 90}, {269, 1, 2, 2, 118, 142, 70}, {268, 233, 4, 1, 140, 160, 90},
+                {269, 234, 2, 2, 118, 142, 70}, {272, 3, 4, 1, 140, 160, 90}, {273, 1, 2, 2, 118, 142, 70}, {272, 233, 4, 1, 140, 160, 90},
+                {273, 234, 2, 2, 118, 142, 70}, {276, 3, 4, 1, 140, 160, 90}, {277, 4, 2, 2, 118, 142, 70}, {276, 233, 4, 1, 140, 160, 90},
+                {277, 234, 2, 2, 118, 142, 70}, {280, 3, 4, 1, 140, 160, 90}, {281, 4, 2, 2, 118, 142, 70}, {280, 233, 4, 1, 140, 160, 90},
+                {281, 234, 2, 2, 118, 142, 70}, {284, 3, 4, 1, 140, 160, 90}, {285, 4, 2, 2, 118, 142, 70}, {284, 233, 4, 1, 140, 160, 90},
+                {285, 234, 2, 2, 118, 142, 70}, {288, 3, 4, 1, 140, 160, 90}, {289, 4, 2, 2, 118, 142, 70}, {288, 233, 4, 1, 140, 160, 90},
+                {289, 231, 2, 2, 118, 142, 70}, {292, 3, 4, 1, 140, 160, 90}, {293, 1, 2, 2, 118, 142, 70}, {292, 233, 4, 1, 140, 160, 90},
+                {293, 234, 2, 2, 118, 142, 70}, {293, 232, 2, 3, 186, 140, 190}, {296, 3, 4, 1, 140, 160, 90}, {297, 4, 2, 2, 118, 142, 70},
+                {296, 233, 4, 1, 140, 160, 90}, {297, 231, 2, 2, 118, 142, 70}, {300, 3, 4, 1, 140, 160, 90}, {301, 1, 2, 2, 118, 142, 70},
+                {300, 233, 4, 1, 140, 160, 90}, {301, 231, 2, 2, 118, 142, 70}, {304, 3, 4, 1, 140, 160, 90}, {305, 1, 2, 2, 118, 142, 70},
+                {305, 2, 2, 3, 186, 140, 190}, {304, 233, 4, 1, 140, 160, 90}, {305, 231, 2, 2, 118, 142, 70}, {308, 3, 4, 1, 140, 160, 90},
+                {309, 1, 2, 2, 118, 142, 70}, {309, 2, 2, 3, 186, 140, 190}, {308, 233, 4, 1, 140, 160, 90}, {309, 231, 2, 2, 118, 142, 70},
+                {312, 3, 4, 1, 140, 160, 90}, {313, 4, 2, 2, 118, 142, 70}, {312, 233, 4, 1, 140, 160, 90}, {313, 231, 2, 2, 118, 142, 70},
+                {316, 3, 4, 1, 140, 160, 90}, {317, 1, 2, 2, 118, 142, 70}, {316, 233, 4, 1, 140, 160, 90}, {317, 231, 2, 2, 118, 142, 70},
+                {320, 3, 4, 1, 140, 160, 90}, {321, 1, 2, 2, 118, 142, 70}, {320, 233, 4, 1, 140, 160, 90}, {321, 234, 2, 2, 118, 142, 70},
+                {324, 3, 4, 1, 140, 160, 90}, {325, 1, 2, 2, 118, 142, 70}, {324, 233, 4, 1, 140, 160, 90}, {325, 231, 2, 2, 118, 142, 70},
+                {328, 3, 4, 1, 140, 160, 90}, {329, 1, 2, 2, 118, 142, 70}, {328, 233, 4, 1, 140, 160, 90}, {329, 234, 2, 2, 118, 142, 70},
+                {332, 3, 4, 1, 140, 160, 90}, {333, 4, 2, 2, 118, 142, 70}, {332, 233, 4, 1, 140, 160, 90}, {333, 234, 2, 2, 118, 142, 70},
+                {336, 3, 4, 1, 140, 160, 90}, {337, 4, 2, 2, 118, 142, 70}, {337, 2, 2, 3, 186, 140, 190}, {336, 233, 4, 1, 140, 160, 90},
+                {337, 234, 2, 2, 118, 142, 70}, {340, 3, 4, 1, 140, 160, 90}, {341, 4, 2, 2, 118, 142, 70}, {340, 233, 4, 1, 140, 160, 90},
+                {341, 231, 2, 2, 118, 142, 70}, {344, 3, 4, 1, 140, 160, 90}, {345, 1, 2, 2, 118, 142, 70}, {344, 233, 4, 1, 140, 160, 90},
+                {345, 231, 2, 2, 118, 142, 70}, {345, 232, 2, 3, 186, 140, 190}, {52, 3, 1, 4, 140, 160, 90}, {50, 4, 2, 2, 118, 142, 70},
+                {53, 2, 2, 3, 186, 140, 190}, {345, 3, 1, 4, 140, 160, 90}, {343, 4, 2, 2, 118, 142, 70}, {52, 7, 1, 4, 140, 160, 90},
+                {50, 8, 2, 2, 118, 142, 70}, {345, 7, 1, 4, 140, 160, 90}, {346, 8, 2, 2, 118, 142, 70}, {52, 11, 1, 4, 140, 160, 90},
+                {53, 12, 2, 2, 118, 142, 70}, {345, 11, 1, 4, 140, 160, 90}, {346, 12, 2, 2, 118, 142, 70}, {52, 15, 1, 4, 140, 160, 90},
+                {50, 16, 2, 2, 118, 142, 70}, {345, 15, 1, 4, 140, 160, 90}, {346, 16, 2, 2, 118, 142, 70}, {346, 14, 2, 3, 186, 140, 190},
+                {52, 19, 1, 4, 140, 160, 90}, {53, 20, 2, 2, 118, 142, 70}, {345, 19, 1, 4, 140, 160, 90}, {346, 20, 2, 2, 118, 142, 70},
+                {346, 18, 2, 3, 186, 140, 190}, {52, 23, 1, 4, 140, 160, 90}, {53, 24, 2, 2, 118, 142, 70}, {345, 23, 1, 4, 140, 160, 90},
+                {346, 24, 2, 2, 118, 142, 70}, {346, 22, 2, 3, 186, 140, 190}, {52, 27, 1, 4, 140, 160, 90}, {53, 28, 2, 2, 118, 142, 70},
+                {345, 27, 1, 4, 140, 160, 90}, {346, 28, 2, 2, 118, 142, 70}, {52, 31, 1, 4, 140, 160, 90}, {53, 32, 2, 2, 118, 142, 70},
+                {345, 31, 1, 4, 140, 160, 90}, {346, 32, 2, 2, 118, 142, 70}, {52, 35, 1, 4, 140, 160, 90}, {53, 36, 2, 2, 118, 142, 70},
+                {345, 35, 1, 4, 140, 160, 90}, {343, 36, 2, 2, 118, 142, 70}, {52, 39, 1, 4, 140, 160, 90}, {53, 40, 2, 2, 118, 142, 70},
+                {345, 39, 1, 4, 140, 160, 90}, {343, 40, 2, 2, 118, 142, 70}, {346, 38, 2, 3, 186, 140, 190}, {52, 43, 1, 4, 140, 160, 90},
+                {50, 44, 2, 2, 118, 142, 70}, {345, 43, 1, 4, 140, 160, 90}, {343, 44, 2, 2, 118, 142, 70}, {52, 47, 1, 4, 140, 160, 90},
+                {50, 48, 2, 2, 118, 142, 70}, {345, 47, 1, 4, 140, 160, 90}, {343, 48, 2, 2, 118, 142, 70}, {52, 51, 1, 4, 140, 160, 90},
+                {50, 52, 2, 2, 118, 142, 70}, {345, 51, 1, 4, 140, 160, 90}, {346, 52, 2, 2, 118, 142, 70}, {52, 55, 1, 4, 140, 160, 90},
+                {50, 56, 2, 2, 118, 142, 70}, {53, 54, 2, 3, 186, 140, 190}, {345, 55, 1, 4, 140, 160, 90}, {346, 56, 2, 2, 118, 142, 70},
+                {52, 59, 1, 4, 140, 160, 90}, {50, 60, 2, 2, 118, 142, 70}, {345, 59, 1, 4, 140, 160, 90}, {346, 60, 2, 2, 118, 142, 70},
+                {346, 58, 2, 3, 186, 140, 190}, {52, 63, 1, 4, 140, 160, 90}, {50, 64, 2, 2, 118, 142, 70}, {345, 63, 1, 4, 140, 160, 90},
+                {343, 64, 2, 2, 118, 142, 70}, {52, 67, 1, 4, 140, 160, 90}, {50, 68, 2, 2, 118, 142, 70}, {345, 67, 1, 4, 140, 160, 90},
+                {343, 68, 2, 2, 118, 142, 70}, {52, 71, 1, 4, 140, 160, 90}, {50, 72, 2, 2, 118, 142, 70}, {53, 70, 2, 3, 186, 140, 190},
+                {345, 71, 1, 4, 140, 160, 90}, {346, 72, 2, 2, 118, 142, 70}, {52, 75, 1, 4, 140, 160, 90}, {50, 76, 2, 2, 118, 142, 70},
+                {345, 75, 1, 4, 140, 160, 90}, {346, 76, 2, 2, 118, 142, 70}, {52, 79, 1, 4, 140, 160, 90}, {53, 80, 2, 2, 118, 142, 70},
+                {345, 79, 1, 4, 140, 160, 90}, {343, 80, 2, 2, 118, 142, 70}, {52, 83, 1, 4, 140, 160, 90}, {50, 84, 2, 2, 118, 142, 70},
+                {53, 82, 2, 3, 186, 140, 190}, {345, 83, 1, 4, 140, 160, 90}, {343, 84, 2, 2, 118, 142, 70}, {52, 87, 1, 4, 140, 160, 90},
+                {50, 88, 2, 2, 118, 142, 70}, {345, 87, 1, 4, 140, 160, 90}, {346, 88, 2, 2, 118, 142, 70}, {346, 86, 2, 3, 186, 140, 190},
+                {52, 91, 1, 4, 140, 160, 90}, {53, 92, 2, 2, 118, 142, 70}, {345, 91, 1, 4, 140, 160, 90}, {343, 92, 2, 2, 118, 142, 70},
+                {52, 95, 1, 4, 140, 160, 90}, {53, 96, 2, 2, 118, 142, 70}, {345, 95, 1, 4, 140, 160, 90}, {346, 96, 2, 2, 118, 142, 70},
+                {52, 99, 1, 4, 140, 160, 90}, {53, 100, 2, 2, 118, 142, 70}, {345, 99, 1, 4, 140, 160, 90}, {346, 100, 2, 2, 118, 142, 70},
+                {52, 103, 1, 4, 140, 160, 90}, {50, 104, 2, 2, 118, 142, 70}, {53, 102, 2, 3, 186, 140, 190}, {345, 103, 1, 4, 140, 160, 90},
+                {343, 104, 2, 2, 118, 142, 70}, {52, 107, 1, 4, 140, 160, 90}, {50, 108, 2, 2, 118, 142, 70}, {345, 107, 1, 4, 140, 160, 90},
+                {343, 108, 2, 2, 118, 142, 70}, {52, 111, 1, 4, 140, 160, 90}, {50, 112, 2, 2, 118, 142, 70}, {345, 111, 1, 4, 140, 160, 90},
+                {346, 112, 2, 2, 118, 142, 70}, {52, 115, 1, 4, 140, 160, 90}, {50, 116, 2, 2, 118, 142, 70}, {345, 115, 1, 4, 140, 160, 90},
+                {343, 116, 2, 2, 118, 142, 70}, {52, 119, 1, 4, 140, 160, 90}, {50, 120, 2, 2, 118, 142, 70}, {345, 119, 1, 4, 140, 160, 90},
+                {346, 120, 2, 2, 118, 142, 70}, {52, 123, 1, 4, 140, 160, 90}, {53, 124, 2, 2, 118, 142, 70}, {345, 123, 1, 4, 140, 160, 90},
+                {343, 124, 2, 2, 118, 142, 70}, {52, 127, 1, 4, 140, 160, 90}, {50, 128, 2, 2, 118, 142, 70}, {345, 127, 1, 4, 140, 160, 90},
+                {346, 128, 2, 2, 118, 142, 70}, {52, 131, 1, 4, 140, 160, 90}, {53, 132, 2, 2, 118, 142, 70}, {345, 131, 1, 4, 140, 160, 90},
+                {343, 132, 2, 2, 118, 142, 70}, {52, 135, 1, 4, 140, 160, 90}, {53, 136, 2, 2, 118, 142, 70}, {345, 135, 1, 4, 140, 160, 90},
+                {346, 136, 2, 2, 118, 142, 70}, {52, 139, 1, 4, 140, 160, 90}, {50, 140, 2, 2, 118, 142, 70}, {345, 139, 1, 4, 140, 160, 90},
+                {343, 140, 2, 2, 118, 142, 70}, {52, 143, 1, 4, 140, 160, 90}, {50, 144, 2, 2, 118, 142, 70}, {53, 142, 2, 3, 186, 140, 190},
+                {345, 143, 1, 4, 140, 160, 90}, {343, 144, 2, 2, 118, 142, 70}, {52, 147, 1, 4, 140, 160, 90}, {50, 148, 2, 2, 118, 142, 70},
+                {345, 147, 1, 4, 140, 160, 90}, {343, 148, 2, 2, 118, 142, 70}, {52, 151, 1, 4, 140, 160, 90}, {50, 152, 2, 2, 118, 142, 70},
+                {345, 151, 1, 4, 140, 160, 90}, {346, 152, 2, 2, 118, 142, 70}, {346, 150, 2, 3, 186, 140, 190}, {52, 155, 1, 4, 140, 160, 90},
+                {53, 156, 2, 2, 118, 142, 70}, {345, 155, 1, 4, 140, 160, 90}, {346, 156, 2, 2, 118, 142, 70}, {346, 154, 2, 3, 186, 140, 190},
+                {52, 159, 1, 4, 140, 160, 90}, {53, 160, 2, 2, 118, 142, 70}, {345, 159, 1, 4, 140, 160, 90}, {346, 160, 2, 2, 118, 142, 70},
+                {52, 163, 1, 4, 140, 160, 90}, {50, 164, 2, 2, 118, 142, 70}, {53, 162, 2, 3, 186, 140, 190}, {345, 163, 1, 4, 140, 160, 90},
+                {346, 164, 2, 2, 118, 142, 70}, {52, 167, 1, 4, 140, 160, 90}, {53, 168, 2, 2, 118, 142, 70}, {345, 167, 1, 4, 140, 160, 90},
+                {346, 168, 2, 2, 118, 142, 70}, {52, 171, 1, 4, 140, 160, 90}, {53, 172, 2, 2, 118, 142, 70}, {345, 171, 1, 4, 140, 160, 90},
+                {343, 172, 2, 2, 118, 142, 70}, {52, 175, 1, 4, 140, 160, 90}, {53, 176, 2, 2, 118, 142, 70}, {345, 175, 1, 4, 140, 160, 90},
+                {346, 176, 2, 2, 118, 142, 70}, {52, 179, 1, 4, 140, 160, 90}, {53, 180, 2, 2, 118, 142, 70}, {345, 179, 1, 4, 140, 160, 90},
+                {346, 180, 2, 2, 118, 142, 70}, {52, 183, 1, 4, 140, 160, 90}, {50, 184, 2, 2, 118, 142, 70}, {53, 182, 2, 3, 186, 140, 190},
+                {345, 183, 1, 4, 140, 160, 90}, {343, 184, 2, 2, 118, 142, 70}, {52, 187, 1, 4, 140, 160, 90}, {50, 188, 2, 2, 118, 142, 70},
+                {345, 187, 1, 4, 140, 160, 90}, {343, 188, 2, 2, 118, 142, 70}, {52, 191, 1, 4, 140, 160, 90}, {53, 192, 2, 2, 118, 142, 70},
+                {345, 191, 1, 4, 140, 160, 90}, {346, 192, 2, 2, 118, 142, 70}, {52, 195, 1, 4, 140, 160, 90}, {50, 196, 2, 2, 118, 142, 70},
+                {345, 195, 1, 4, 140, 160, 90}, {343, 196, 2, 2, 118, 142, 70}, {346, 194, 2, 3, 186, 140, 190}, {52, 199, 1, 4, 140, 160, 90},
+                {53, 200, 2, 2, 118, 142, 70}, {345, 199, 1, 4, 140, 160, 90}, {343, 200, 2, 2, 118, 142, 70}, {52, 203, 1, 4, 140, 160, 90},
+                {50, 204, 2, 2, 118, 142, 70}, {345, 203, 1, 4, 140, 160, 90}, {346, 204, 2, 2, 118, 142, 70}, {52, 207, 1, 4, 140, 160, 90},
+                {53, 208, 2, 2, 118, 142, 70}, {345, 207, 1, 4, 140, 160, 90}, {346, 208, 2, 2, 118, 142, 70}, {52, 211, 1, 4, 140, 160, 90},
+                {50, 212, 2, 2, 118, 142, 70}, {345, 211, 1, 4, 140, 160, 90}, {343, 212, 2, 2, 118, 142, 70}, {52, 215, 1, 4, 140, 160, 90},
+                {50, 216, 2, 2, 118, 142, 70}, {345, 215, 1, 4, 140, 160, 90}, {346, 216, 2, 2, 118, 142, 70}, {52, 219, 1, 4, 140, 160, 90},
+                {53, 220, 2, 2, 118, 142, 70}, {345, 219, 1, 4, 140, 160, 90}, {346, 220, 2, 2, 118, 142, 70}, {346, 218, 2, 3, 186, 140, 190},
+                {52, 223, 1, 4, 140, 160, 90}, {50, 224, 2, 2, 118, 142, 70}, {53, 222, 2, 3, 186, 140, 190}, {345, 223, 1, 4, 140, 160, 90},
+                {343, 224, 2, 2, 118, 142, 70}, {52, 227, 1, 4, 140, 160, 90}, {53, 228, 2, 2, 118, 142, 70}, {345, 227, 1, 4, 140, 160, 90},
+                {346, 228, 2, 2, 118, 142, 70}, {52, 231, 1, 4, 140, 160, 90}, {50, 232, 2, 2, 118, 142, 70}, {345, 231, 1, 4, 140, 160, 90},
+                {343, 232, 2, 2, 118, 142, 70}, {298, 93, 1, 15, 112, 140, 72}, {296, 93, 3, 3, 204, 162, 208}, {298, 96, 3, 3, 204, 162, 208},
+                {296, 99, 3, 3, 204, 162, 208}, {298, 102, 3, 3, 204, 162, 208}, {296, 104, 4, 2, 118, 142, 70}, {302, 82, 1, 26, 112, 140, 72},
+                {300, 82, 3, 3, 204, 162, 208}, {302, 85, 3, 3, 204, 162, 208}, {300, 88, 3, 3, 204, 162, 208}, {302, 91, 3, 3, 178, 128, 184},
+                {300, 104, 4, 2, 118, 142, 70}, {308, 89, 1, 19, 112, 140, 72}, {306, 89, 3, 3, 178, 128, 184}, {308, 92, 3, 3, 178, 128, 184},
+                {306, 95, 3, 3, 204, 162, 208}, {308, 98, 3, 3, 204, 162, 208}, {306, 104, 4, 2, 118, 142, 70}, {311, 81, 1, 27, 112, 140, 72},
+                {309, 81, 3, 3, 204, 162, 208}, {311, 84, 3, 3, 204, 162, 208}, {309, 87, 3, 3, 178, 128, 184}, {311, 90, 3, 3, 204, 162, 208},
+                {309, 104, 4, 2, 118, 142, 70}, {318, 85, 1, 23, 112, 140, 72}, {316, 85, 3, 3, 178, 128, 184}, {318, 88, 3, 3, 204, 162, 208},
+                {316, 91, 3, 3, 178, 128, 184}, {318, 94, 3, 3, 204, 162, 208}, {316, 104, 4, 2, 118, 142, 70}, {323, 82, 1, 26, 112, 140, 72},
+                {321, 82, 3, 3, 204, 162, 208}, {323, 85, 3, 3, 178, 128, 184}, {321, 88, 3, 3, 204, 162, 208}, {323, 91, 3, 3, 178, 128, 184},
+                {321, 104, 4, 2, 118, 142, 70}, {327, 94, 1, 14, 112, 140, 72}, {325, 94, 3, 3, 204, 162, 208}, {327, 97, 3, 3, 204, 162, 208},
+                {325, 100, 3, 3, 178, 128, 184}, {327, 103, 3, 3, 204, 162, 208}, {325, 104, 4, 2, 118, 142, 70}, {56, 223, 1, 12, 112, 140, 72},
+                {54, 223, 3, 3, 204, 162, 208}, {56, 226, 3, 3, 204, 162, 208}, {54, 229, 3, 3, 204, 162, 208}, {56, 232, 3, 3, 178, 128, 184},
+                {54, 231, 4, 2, 118, 142, 70}, {61, 222, 1, 13, 112, 140, 72}, {59, 222, 3, 3, 178, 128, 184}, {61, 225, 3, 3, 204, 162, 208},
+                {59, 228, 3, 3, 204, 162, 208}, {61, 231, 3, 3, 204, 162, 208}, {59, 231, 4, 2, 118, 142, 70}, {67, 221, 1, 14, 112, 140, 72},
+                {65, 221, 3, 3, 178, 128, 184}, {67, 224, 3, 3, 178, 128, 184}, {65, 227, 3, 3, 204, 162, 208}, {67, 230, 3, 3, 204, 162, 208},
+                {65, 231, 4, 2, 118, 142, 70}, {71, 224, 1, 11, 112, 140, 72}, {69, 224, 3, 3, 204, 162, 208}, {71, 227, 3, 3, 178, 128, 184},
+                {69, 230, 3, 3, 178, 128, 184}, {71, 233, 3, 3, 178, 128, 184}, {69, 231, 4, 2, 118, 142, 70}, {330, 217, 1, 18, 112, 140, 72},
+                {328, 217, 3, 3, 178, 128, 184}, {330, 220, 3, 3, 178, 128, 184}, {328, 223, 3, 3, 178, 128, 184}, {330, 226, 3, 3, 204, 162, 208},
+                {328, 231, 4, 2, 118, 142, 70}, {335, 224, 1, 11, 112, 140, 72}, {333, 224, 3, 3, 204, 162, 208}, {335, 227, 3, 3, 204, 162, 208},
+                {333, 230, 3, 3, 204, 162, 208}, {335, 233, 3, 3, 204, 162, 208}, {333, 231, 4, 2, 118, 142, 70}, {339, 221, 1, 14, 112, 140, 72},
+                {337, 221, 3, 3, 178, 128, 184}, {339, 224, 3, 3, 178, 128, 184}, {337, 227, 3, 3, 178, 128, 184}, {339, 230, 3, 3, 204, 162, 208},
+                {337, 231, 4, 2, 118, 142, 70}, {343, 223, 1, 12, 112, 140, 72}, {341, 223, 3, 3, 178, 128, 184}, {343, 226, 3, 3, 178, 128, 184},
+                {341, 229, 3, 3, 204, 162, 208}, {343, 232, 3, 3, 204, 162, 208}, {341, 231, 4, 2, 118, 142, 70}};
+            auto box = [](float x, float y, float w, float h, u32 color) { C2D_DrawRectSolid(x, y, 0, w, h, color); };
+            auto say = [&](const char *str, float x, float y, float size, u32 color) {
+                C2D_Text t;
+                C2D_TextBufClear(tb);
+                C2D_TextParse(&t, tb, str);
+                C2D_DrawText(&t, C2D_WithColor, x, y, 0, size, size, color);
+            };
+            const u32 rim = C2D_Color32(96, 66, 62, 255), edge = C2D_Color32(190, 160, 142, 255),
+                      fill = C2D_Color32(234, 216, 198, 255), cream = C2D_Color32(255, 250, 240, 255);
+            auto slot = [&](float x, float y, float size, bool on) { // a soft cream slot
+                box(x, y, size, size, on ? C2D_Color32(150, 100, 150, 255) : edge);
+                box(x + 2, y + 2, size - 3, size - 3, cream);
+                box(x + 2, y + 2, size - 4, size - 4, on ? C2D_Color32(226, 204, 224, 255) : fill);
+            };
+            auto art = [&](int item, float x, float y, float px) { // an item's pixel picture
+                for (int i = 0; i < 256; i++) {
+                    char c = itemArt[item][i / 16][i % 16];
+                    if (c == '.') continue;
+                    bool dk = c >= 'A' && c <= 'Z';
+                    const u8 *col = itemColors[c - (dk ? 'A' : 'a')];
+                    int d = dk ? 42 : 100;
+                    box(x + (i % 16) * px, y + (i / 16) * px, px, px, C2D_Color32(col[0] * d / 100, col[1] * d / 100, col[2] * d / 100, 255));
+                }
+            };
+            auto count = [&](int n, float x, float y) {
+                char num[12];
+                snprintf(num, sizeof(num), "%d", n);
+                say(num, x + 1, y + 1, 0.36f, rim);
+                say(num, x, y, 0.36f, cream);
+            };
+            box(48, 0, 304, 240, edge);
+            box(50, 2, 300, 236, C2D_Color32(250, 245, 238, 255));
+            for (int i = 0; i < 4; i++) // your sword, axe, shovel and wand
+            {
+                slot(60, 14 + i * 26, 25, hand == 13 + i);
+                if (creative || (gear[0] & (1 << i))) art(13 + i, 64, 18 + i * 26, 1);
+            }
+            box(92, 14, 78, 103, rim);
+            box(94, 16, 74, 99, C2D_Color32(134, 104, 106, 255));
+            drawMySkin(131, 21, 1.0f);
+
+            say("Crafting", 232, 13, 0.55f, rim);
+            const int mats[4] = {have[WOOD], have[PLANK], sticks, wheat};
+            for (int i = 0; i < 4; i++) {
+                float x = 200 + (i % 2) * 28, y = 36 + (i / 2) * 28;
+                slot(x, y, 27, false);
+                if (!mats[i]) continue;
+                if (i < 2) cube(x + 1, y, rgb[i ? PLANK : WOOD]);
+                else if (i == 2) art(2, x + 6, y + 6, 1);
+                else box(x + 8, y + 5, 10, 16, C2D_Color32(226, 188, 80, 255));
+                count(mats[i], x + 4, y + 15);
+            }
+            box(262, 62, 18, 6, C2D_Color32(214, 190, 170, 255)); // arrow to what you hold
+            C2D_DrawTriangle(280, 56, C2D_Color32(214, 190, 170, 255), 292, 65, C2D_Color32(214, 190, 170, 255), 280, 74, C2D_Color32(214, 190, 170, 255), 0);
+            slot(300, 50, 31, true);
+            if (hand >= 0) art(hand, 303, 53, 1.5f);
+            else if (pick != WATER && (creative || have[pick])) cube(303, 52, rgb[pick]);
+            if (!creative)
+                for (int i = 0; i < 10; i++) { // little hearts and strawberries
+                    float x = 200 + i * 9;
+                    u32 heart = health > i * 2 ? C2D_Color32(255, 90, 125, 255) : rim;
+                    box(x, 95, 3, 3, heart); box(x + 4, 95, 3, 3, heart); box(x, 97, 7, 3, heart); box(x + 1, 100, 5, 2, heart); box(x + 3, 102, 1, 2, heart);
+                    u32 berry = hunger > i * 2 ? C2D_Color32(240, 80, 90, 255) : rim;
+                    box(x + 1, 106, 5, 2, C2D_Color32(110, 180, 80, 255)); box(x, 108, 7, 4, berry); box(x + 2, 112, 3, 2, berry);
+                }
+
+            // everything you carry, 9 x 3
+            struct Has { int block, item, n; } bag[27];
+            int used = 0;
+            auto put = [&](int block, int item, int n) {
+                if (used < 27 && (creative || n > 0)) bag[used++] = {block, item, n};
+            };
+            const int foods[10] = {cookedFish, bread, bakedPotato, baked, apples, veg[3], veg[2], veg[0], veg[1], fish};
+            const int tools[3] = {pickaxe, hoe, sticks};
+            if (!creative) {
+                for (int i = 0; i < 3; i++) put(0, i, tools[i]);
+                for (int i = 0; i < 10; i++) put(0, 3 + i, foods[i]);
+            }
+            for (int t = GRASS; t < TYPES; t++)
+                if (placeable(t)) put(t, -1, have[t]);
+            for (int k = 0; k < 27; k++) {
+                float x = 74 + (k % 9) * 28, y = 124 + (k / 9) * 28;
+                slot(x, y, 27, false);
+                if (k >= used) continue;
+                if (bag[k].block) cube(x + 1, y, rgb[bag[k].block]);
+                else art(bag[k].item, x + 1, y + 1, 1.5f);
+                if (!creative) count(bag[k].n, x + 3, y + 15);
+            }
+            for (int k = 0; k < 9; k++) { // your hotbar
+                int type = GRASS + barStart + k;
+                float x = 74 + k * 28;
+                slot(x, 209, 27, hand < 0 && type == pick);
+                if (creative || have[type]) cube(x + 1, 209, rgb[type]);
+                else { // an empty slot grows a tulip
+                    const u32 stem = C2D_Color32(96, 150, 70, 255),
+                              bud = k % 3 == 0 ? C2D_Color32(214, 180, 230, 255) : k % 3 == 1 ? C2D_Color32(220, 60, 60, 255) : C2D_Color32(240, 150, 60, 255);
+                    box(x + 13, 221, 2, 12, stem); box(x + 9, 224, 4, 3, stem); box(x + 15, 227, 4, 3, stem);
+                    box(x + 10, 215, 8, 6, bud); box(x + 10, 213, 2, 2, bud); box(x + 16, 213, 2, 2, bud);
+                }
+            }
+            for (auto &v : ivy) box(v[0], v[1], v[2], v[3], C2D_Color32(v[4], v[5], v[6], 255));
+            for (int i = 0; i < 3; i++) box(264, 80 + i * 4, 22, 4, C2D_Color32(i == 1 ? 255 : 196, i == 1 ? 244 : 140, i == 1 ? 230 : 180, 255)); // a little book
+        }
+
+        C2D_TargetClear(bottom, C2D_Color32(50, 50, 55, 255));
+        C2D_SceneBegin(bottom);
+        // cherry blossom theme: soft pink sky, a branch and drifting petals
+        const u32 plum = C2D_Color32(110, 52, 72, 255), cream = C2D_Color32(255, 244, 222, 255),
+                  wood = C2D_Color32(122, 74, 48, 255), gold = C2D_Color32(240, 175, 40, 255);
+        auto flower = [](float x, float y) {
+            const u32 petal = C2D_Color32(255, 140, 185, 255);
+            C2D_DrawRectSolid(x + 3, y, 0, 4, 4, petal);
+            C2D_DrawRectSolid(x, y + 3, 0, 4, 4, petal);
+            C2D_DrawRectSolid(x + 6, y + 3, 0, 4, 4, petal);
+            C2D_DrawRectSolid(x + 3, y + 6, 0, 4, 4, petal);
+            C2D_DrawRectSolid(x + 3, y + 3, 0, 4, 4, C2D_Color32(255, 220, 90, 255));
+        };
+        scene((int)((osGetTime() / 16) % 1000000), 40); // same panorama and petals as the main menu
+        char s[256];
+        C2D_Text t;
+        const u32 white = C2D_Color32(255, 255, 255, 255);
+        auto write = [&](const char *str, float x, float y, float size, u32 color) {
+            C2D_TextBufClear(tb);
+            C2D_TextParse(&t, tb, str);
+            C2D_DrawText(&t, C2D_WithColor, x, y, 0, size, size, color);
+        };
+        // icon buttons: under the hotbar, or in their old corner while the inventory covers the screen
+        {
+            float ix = invOpen ? 196 : 112, iy = invOpen ? 6 : 76, cx = invOpen ? 266 : 176;
+            auto box = [](float x, float y, float w, float h, u32 color) { C2D_DrawRectSolid(x, y, 0, w, h, color); };
+            if (invOpen) { // back: an arrow
+                C2D_DrawTriangle(ix + 2, iy + 14, plum, ix + 16, iy + 3, plum, ix + 16, iy + 25, plum, 0);
+                box(ix + 16, iy + 10, 14, 8, plum);
+            } else { // inventory: a little chest
+                box(ix, iy + 2, 32, 26, plum);
+                box(ix + 2, iy + 4, 28, 8, C2D_Color32(208, 146, 90, 255));
+                box(ix + 2, iy + 14, 28, 12, C2D_Color32(176, 114, 68, 255));
+                box(ix + 13, iy + 10, 6, 8, gold);
+            }
+            // chat: a speech bubble with three dots
+            box(cx + 2, iy + 2, 30, 20, plum);
+            box(cx, iy + 4, 34, 16, plum);
+            box(cx + 3, iy + 4, 28, 16, white);
+            C2D_DrawTriangle(cx + 6, iy + 21, plum, cx + 16, iy + 21, plum, cx + 6, iy + 29, plum, 0);
+            for (int i = 0; i < 3; i++) box(cx + 8 + i * 7, iy + 10, 4, 4, C2D_Color32(224, 130, 155, 255));
+        }
+        if (!invOpen) {
+            const int by = 76; // level with the chest and chat icons
+            C2D_DrawRectSolid(216, by, 0, 100, 26, C2D_Color32(150, 90, 100, 255)); // HOME button
+            write(menuPage(pick) == 0 ? "HOME" : menuPage(pick) == 1 ? "MORE" : menuPage(pick) == 2 ? "WOODS" : menuPage(pick) == 3 ? "PINK" : "BLOCKS", 244, by + 5, 0.5f, white);
+            if (!creative) {
+                const u32 pinkFull = C2D_Color32(255, 110, 145, 255), pinkHalf = C2D_Color32(190, 100, 125, 255),
+                          gone = C2D_Color32(80, 50, 55, 255), leaf = C2D_Color32(90, 165, 70, 255);
+                float hy = pick < BED ? 6 : 126; // furniture rows take the top
+                for (int i = 0; i < 10; i++) {
+                    float x = 7 + i * 13, fx = 302 - i * 13;
+                    u32 heart = health > i * 2 + 1 ? pinkFull : health > i * 2 ? pinkHalf : gone;
+                    C2D_DrawRectSolid(x + 1, hy, 0, 4, 2, heart);
+                    C2D_DrawRectSolid(x + 7, hy, 0, 4, 2, heart);
+                    C2D_DrawRectSolid(x, hy + 2, 0, 12, 4, heart);
+                    C2D_DrawTriangle(x, hy + 6, heart, x + 12, hy + 6, heart, x + 6, hy + 12, heart, 0);
+                    C2D_DrawRectSolid(x + 2, hy + 2, 0, 2, 2, C2D_Color32(255, 215, 225, 255));
+                    u32 berry = hunger > i * 2 + 1 ? pinkFull : hunger > i * 2 ? pinkHalf : gone; // strawberries
+                    C2D_DrawRectSolid(fx + 1, hy + 2, 0, 10, 5, berry);
+                    C2D_DrawTriangle(fx + 1, hy + 7, berry, fx + 11, hy + 7, berry, fx + 6, hy + 12, berry, 0);
+                    C2D_DrawRectSolid(fx + 2, hy, 0, 8, 2, leaf);
+                    C2D_DrawRectSolid(fx + 3, hy + 4, 0, 1, 1, white);
+                    C2D_DrawRectSolid(fx + 8, hy + 5, 0, 1, 1, white);
+                    C2D_DrawRectSolid(fx + 5, hy + 7, 0, 1, 1, white);
+                }
+                C2D_DrawRectSolid(70, 110, 0, 180, 15, C2D_Color32(255, 244, 222, 220));
+                snprintf(s, sizeof(s), "Apples %d  Baked %d  Bread %d", apples, baked, bread);
+                write(s, 76, 111, 0.4f, plum);
+            }
+            // bottom left: your skin
+            drawMySkin(52, 144, 1.0f);
+            // bottom right: mini map, 30 x 30 blocks around you, seen from above
+            C2D_DrawRectSolid(220, 140, 0, 96, 96, wood);
+            C2D_DrawRectSolid(223, 143, 0, 90, 90, C2D_Color32(60, 50, 60, 255));
+            for (int i = 0; i < 30; i++)
+                for (int k = 0; k < 30; k++) {
+                    int mx = (int)p[0] - 15 + i, mz = (int)p[2] + 14 - k;
+                    if (mx < 0 || mz < 0 || mx >= W || mz >= D) continue;
+                    int y = H - 1;
+                    while (y > 0 && !get(mx, y, mz)) y--;
+                    int block = get(mx, y, mz), light = 70 + y * 30 / H; // higher is brighter
+                    if (block)
+                        C2D_DrawRectSolid(223 + i * 3, 143 + k * 3, 0, 3, 3,
+                                          C2D_Color32(rgb[block][0] * light / 100, rgb[block][1] * light / 100, rgb[block][2] * light / 100, 255));
+                }
+            // you, with a dot showing where you look
+            C2D_DrawRectSolid(266, 186, 0, 5, 5, C2D_Color32(220, 30, 50, 255));
+            C2D_DrawRectSolid(267 + sinf(yaw) * 6, 187 - cosf(yaw) * 6, 0, 3, 3, white);
+        }
+        for (int i = 0; (menuPage(pick) == 1 && i < BIRCH - BED) || (menuPage(pick) == 2 && i <= MICROWAVE - SOFA); i++) { // furniture, two rows of six
+            int type = (menuPage(pick) == 1 ? BED : SOFA) + i, x = 4 + (i % 6) * 52, y = 4 + (i / 6) * 29;
+            C2D_DrawRectSolid(x, y, 0, 50, 27, type == pick ? gold : wood);
+            C2D_DrawRectSolid(x + 2, y + 2, 0, 46, 23, C2D_Color32(150, 90, 100, 255));
+            if (creative) snprintf(s, sizeof(s), "%s", names[type]);
+            else snprintf(s, sizeof(s), "%s\n%d", names[type], have[type]);
+            C2D_TextBufClear(tb);
+            C2D_TextParse(&t, tb, s);
+            C2D_DrawText(&t, C2D_WithColor, x + 4, y + (creative ? 8 : 3), 0, 0.36f, 0.36f, C2D_Color32(255, 255, 255, 255));
+        }
+        for (int i = 0; menuPage(pick) == 3 && i < 5; i++) { // woods, door, chest
+            const int five[5] = {BIRCH, OAK, REDWOOD, DOOR, CHEST};
+            int type = five[i], x = 4 + i * 63;
+            C2D_DrawRectSolid(x, 4, 0, 60, 38, type == pick ? gold : wood);
+            C2D_DrawRectSolid(x + 3, 7, 0, 54, 32, C2D_Color32(rgb[type][0] * 3 / 5, rgb[type][1] * 3 / 5, rgb[type][2] * 3 / 5, 255));
+            if (creative) snprintf(s, sizeof(s), "%s", names[type]);
+            else snprintf(s, sizeof(s), "%s\n%d", names[type], have[type]);
+            C2D_TextBufClear(tb);
+            C2D_TextParse(&t, tb, s);
+            C2D_DrawText(&t, C2D_WithColor, x + 6, 10, 0, 0.42f, 0.42f, C2D_Color32(255, 255, 255, 255));
+        }
+        for (int i = 0; menuPage(pick) == 4 && i < 6; i++) { // the pink set
+            int type = PLANKP + i, x = 4 + i * 52;
+            C2D_DrawRectSolid(x, 4, 0, 50, 38, type == pick ? gold : wood);
+            C2D_DrawRectSolid(x + 2, 6, 0, 46, 34, C2D_Color32(176, 96, 126, 255));
+            if (creative) snprintf(s, sizeof(s), "%s", names[type]);
+            else snprintf(s, sizeof(s), "%s\n%d", names[type], have[type]);
+            C2D_TextBufClear(tb);
+            C2D_TextParse(&t, tb, s);
+            C2D_DrawText(&t, C2D_WithColor, x + 4, 10, 0, 0.33f, 0.33f, C2D_Color32(255, 255, 255, 255));
+        }
+        if (!invOpen && pick < BED) { // 9 slot hotbar, it slides when you hold a block past the end
+            int at = pick - GRASS;
+            if (at >= 0 && at < 12) {
+                if (at < barStart) barStart = at;
+                if (at > barStart + 8) barStart = at - 8;
+            }
+            for (int i = 0; i < 6; i++) { // pastel bar above it
+                const u8 pastel[6][3] = {{255,236,214}, {255,214,224}, {236,208,240}, {208,220,248}, {204,240,232}, {226,244,206}};
+                C2D_DrawRectSolid(7 + i * 51, 22, 0, 51, 5, C2D_Color32(pastel[i][0], pastel[i][1], pastel[i][2], 255));
+            }
+            C2D_DrawRectSolid(3, 28, 0, 314, 40, C2D_Color32(58, 34, 24, 255));
+            C2D_DrawRectSolid(5, 30, 0, 310, 36, C2D_Color32(122, 80, 50, 255));
+            for (int k = 0; k < 9; k++) {
+                int type = GRASS + barStart + k, x = 7 + k * 34, tile = type == GRASS ? 1 : type == PLANK ? 7 : type == SAND ? 8 : type == GLASS ? 9 : type >= ROSE ? type + 1 : type;
+                C2D_DrawRectSolid(x + 1, 32, 0, 32, 32, C2D_Color32(168, 124, 80, 255));
+                C2D_DrawRectSolid(x + 3, 34, 0, 28, 28, C2D_Color32(74, 96, 54, 255));
+                float left = (tile % 4) * 0.25f, up = 1 - (tile / 4) * 0.0625f;
+                Tex3DS_SubTexture sub = {16, 16, left, up, left + 0.25f, up - 0.0625f};
+                C2D_Image img = {&tex, &sub};
+                C2D_DrawImageAt(img, x + 5, 36, 0, nullptr, 1.5f, 1.5f);
+                if (!creative) {
+                    snprintf(s, sizeof(s), "%d", have[type]);
+                    write(s, x + 19, 50, 0.45f, C2D_Color32(30, 25, 30, 255));
+                    write(s, x + 18, 49, 0.45f, C2D_Color32(255, 255, 255, 255));
+                }
+            }
+            if (at >= barStart && at < barStart + 9) { // pink frame on the chosen slot
+                float x = 7 + (at - barStart) * 34;
+                const u32 rim = C2D_Color32(255, 170, 200, 255), shine = C2D_Color32(255, 236, 242, 255);
+                for (int k = 0; k < 2; k++) {
+                    float o = k ? 0 : 2, w = 34 + 2 * o;
+                    u32 col = k ? shine : rim;
+                    C2D_DrawRectSolid(x - o, 31 - o, 0, w, 2, col);
+                    C2D_DrawRectSolid(x - o, 63 + o, 0, w, 2, col);
+                    C2D_DrawRectSolid(x - o, 31 - o, 0, 2, w, col);
+                    C2D_DrawRectSolid(x + 32 + o, 31 - o, 0, 2, w, col);
+                }
+            }
+            const int vine[6][2] = {{-2,25}, {312,25}, {-2,61}, {312,61}, {105,63}, {207,63}}; // blossoms on the hotbar
+            for (auto &q : vine) flower(q[0], q[1]);
+        }
+        if (!invOpen) { // cherry blossoms and petals around the edges
+            const int edge[14][2] = {{-3,76}, {7,86}, {-2,98}, {1,112}, {-4,124}, {313,76}, {303,86}, {312,98}, {309,112}, {314,124},
+                                     {-2,230}, {9,233}, {104,231}, {207,231}};
+            for (auto &q : edge) flower(q[0], q[1]);
+            const int petals[12][2] = {{13,42}, {5,74}, {12,100}, {3,134}, {303,42}, {311,76}, {300,100}, {314,132},
+                                       {24,234}, {118,226}, {196,228}, {160,233}};
+            for (auto &q : petals) C2D_DrawRectSolid(q[0], q[1], 0, 4, 3, C2D_Color32(255, 165, 200, 255));
+        }
+        if (invOpen) {
+            Inv inv = {have, &pick, &hunger, &sticks, &pickaxe, &hoe, &wheat, &bread,
+                       {&cookedFish, &bread, &bakedPotato, &baked, &apples, &veg[3], &veg[2], &veg[0], &veg[1], &fish},
+                       creative, names, rgb, p, yaw, msg, &invOpen, &hand, &handPick, gear};
+            invMenu(inv, tb, invTap, tapX, tapY);
+        }
+        invTap = false;
+        C3D_FrameEnd(0);
+        if (invKeyboard()) last = osGetTime();
+    }
+    setRain(0);
+    if (FILE *f = fopen(path, "wb")) { // save the world
+        Save sv = {MAGIC, p[0], p[1], p[2], yaw, pitch, dayTime, health, hunger, apples, creative, sticks, pickaxe, {0}};
+        for (int i = 0; i < 32; i++) sv.have[i] = have[i];
+        fwrite(&sv, sizeof(sv), 1, f);
+        fwrite(map, sizeof(map), 1, f);
+        int more[32] = {0};
+        for (int i = 32; i < TYPES; i++) more[i - 32] = have[i];
+        fwrite(more, sizeof(more), 1, f);
+        fwrite(off, sizeof(off), 1, f);
+        fwrite(&baked, sizeof(baked), 1, f);
+        int farm[4] = {hoe, seeds, wheat, bread};
+        fwrite(farm, sizeof(farm), 1, f);
+        int extra[5] = {veg[0], veg[1], veg[2], veg[3], bakedPotato};
+        fwrite(extra, sizeof(extra), 1, f);
+        int sea[2] = {fish, cookedFish};
+        fwrite(sea, sizeof(sea), 1, f);
+        fclose(f);
+    }
+    saveChests(chestPath);
+    if (FILE *f = fopen(gearPath, "wb")) {
+        fwrite(gear, sizeof(gear), 1, f);
+        fclose(f);
+    }
+    saveShop();
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW); // wait for the GPU before freeing
+    if (playerVbo) linearFree(playerVbo);
+    C3D_FrameEnd(0);
+    C2D_Prepare();
+    shaderProgramFree(&program);
+    DVLB_Free(dvlb);
+    linearFree(vbo);
+    if (heldVbo) linearFree(heldVbo);
+    linearFree(mobVbo);
+    C3D_TexDelete(&tex);
+    freePets();
+    C2D_TextBufDelete(tb);
+    irrstExit();
+    osSetSpeedupEnable(false);
+}
