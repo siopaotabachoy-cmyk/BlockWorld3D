@@ -1,0 +1,372 @@
+#pragma once
+// Mobs: fish and axolotls live in water, land animals by day, zombies, spiders, skeletons at night, slimes any time
+// Hostile ones only in Survival and never on Peaceful (diff 0)
+// Include after world.h has defined Vtx, blocked(), trace() and playSfx()
+
+namespace bw {
+enum { SLIME, ZOMBIE, SPIDER, SKELETON, PIG, SHEEP, COW, CHICKEN, FISH, BLUEFISH, AXOLOTL,
+       ARMADILLO, CAMEL, CAT, WILDCAT, DONKEY, HORSE, MULE, BONEHORSE, FROG, BLOSSOMCOW, PARROT, RABBIT, TURTLE, SNOWMAN, MOSSBACK, HOPPER, FARMER, PEDDLER, BAT, MOTH, COD, SALMON, PUFFER, TADPOLE, SQUID, GLOWSQUID, KINDS };
+struct Mob { bool alive; int type; float x, y, z, vy, yaw, cool, hurt; int hp; float stride, headYaw, headTilt, lookYaw, lookTilt, peek; unsigned lost; };
+// stride: how far into a step, 0 = standing. head: where the head points now, look: where it's turning to, peek: seconds left looking down
+static const char *mobNames[KINDS] = {"slime", "zombie", "spider", "skeleton", "pig", "sheep", "cow", "chicken", "fish", "blue fish", "axolotl",
+    "armadillo", "camel", "cat", "wild cat", "donkey", "horse", "mule", "skeleton horse", "frog", "blossom cow", "parrot", "rabbit", "turtle", "snowman", "mossback", "ember hopper", "farmer", "peddler", "bat", "lantern moth", "cod", "salmon", "pufferfish", "tadpole", "squid", "glow squid"};
+static const char *mobDeaths[SKELETON + 1] = {"A slime got you", "A zombie got you", "A spider got you", "A skeleton got you"};
+static const int mobHp[KINDS] = {4, 8, 6, 8, 6, 6, 8, 2, 2, 2, 4,
+    6, 10, 4, 4, 8, 8, 8, 8, 3, 8, 3, 3, 8, 4, 10, 8, 8, 8, 2, 2, 2, 2, 3, 1, 5, 5};
+static const float mobTall[KINDS] = {0.8f, 1.8f, 0.7f, 1.8f, 1.0f, 1.2f, 1.4f, 0.9f, 0.4f, 0.4f, 0.45f,
+    0.52f, 1.9f, 0.72f, 0.72f, 1.8f, 1.68f, 1.78f, 1.64f, 0.44f, 1.33f, 0.67f, 0.74f, 0.42f, 1.82f, 1.02f, 1.24f, 1.9f, 1.9f, 0.55f, 0.56f, 0.32f, 0.34f, 0.44f, 0.25f, 0.68f, 0.68f};
+static bool hostile(int type) { return type <= SKELETON; }
+static bool swims(int type) { return (type >= FISH && type <= AXOLOTL) || type >= COD; }
+static bool flies(int type) { return type == BAT || type == MOTH; }
+
+// New mob shapes: x0 y0 z0 x1 y1 z1 (in blocks) and a color. +z is the front
+// part: 0 stays still, 1-2 legs, 3-4 arms (they swing while walking, like your own character), 5 head
+struct MobBox { float x0, y0, z0, x1, y1, z1; u8 r, g, b, part, art; }; // art: 1 + which picture in clothArt, 0 = one plain color
+static const MobBox spiderBoxes[] = {
+    {-.3f,.2f,-.55f, .3f,.6f,.05f, 55,45,55}, {-.24f,.22f,.05f, .24f,.55f,.45f, 75,60,70},
+    {-.18f,.4f,.45f, -.06f,.5f,.47f, 255,40,40}, {.06f,.4f,.45f, .18f,.5f,.47f, 255,40,40},
+    {-.65f,0,-.4f, -.55f,.4f,-.3f, 40,32,40}, {-.65f,0,-.1f, -.55f,.4f,0, 40,32,40}, {-.65f,0,.2f, -.55f,.4f,.3f, 40,32,40},
+    {.55f,0,-.4f, .65f,.4f,-.3f, 40,32,40}, {.55f,0,-.1f, .65f,.4f,0, 40,32,40}, {.55f,0,.2f, .65f,.4f,.3f, 40,32,40},
+    {-.6f,.34f,-.12f, .6f,.42f,.02f, 40,32,40}, {-.6f,.34f,.18f, .6f,.42f,.28f, 40,32,40}};
+static const MobBox skeletonBoxes[] = {
+    {-.18f,0,-.06f, -.06f,.75f,.06f, 220,220,205}, {.06f,0,-.06f, .18f,.75f,.06f, 220,220,205},
+    {-.05f,.75f,-.05f, .05f,1.35f,.05f, 190,190,175}, {-.25f,.95f,-.1f, .25f,1.05f,.1f, 225,225,210},
+    {-.27f,1.15f,-.11f, .27f,1.32f,.11f, 225,225,210}, {-.38f,.65f,-.06f, -.28f,1.32f,.06f, 210,210,195},
+    {.28f,.65f,-.06f, .38f,1.32f,.06f, 210,210,195}, {-.23f,1.35f,-.23f, .23f,1.8f,.23f, 235,235,220},
+    {-.16f,1.55f,.23f, -.04f,1.66f,.25f, 25,20,25}, {.04f,1.55f,.23f, .16f,1.66f,.25f, 25,20,25},
+    {-.12f,1.41f,.23f, .12f,1.45f,.25f, 60,55,55}};
+static const MobBox pigBoxes[] = {
+    {-.3f,.25f,-.5f, .3f,.75f,.25f, 240,160,165}, {-.25f,.4f,.25f, .25f,.9f,.65f, 245,170,175},
+    {-.12f,.48f,.65f, .12f,.65f,.73f, 215,115,130}, {-.18f,.7f,.65f, -.08f,.78f,.67f, 35,25,30}, {.08f,.7f,.65f, .18f,.78f,.67f, 35,25,30},
+    {-.28f,0,-.45f, -.12f,.25f,-.29f, 215,130,140}, {.12f,0,-.45f, .28f,.25f,-.29f, 215,130,140},
+    {-.28f,0,.05f, -.12f,.25f,.21f, 215,130,140}, {.12f,0,.05f, .28f,.25f,.21f, 215,130,140},
+    {-.04f,.55f,-.58f, .04f,.63f,-.5f, 215,115,130}};
+static const MobBox sheepBoxes[] = {
+    {-.36f,.4f,-.55f, .36f,1.05f,.3f, 245,242,232}, {-.2f,.7f,.3f, .2f,1.1f,.62f, 120,100,95},
+    {-.23f,1.02f,.28f, .23f,1.2f,.55f, 245,242,232},
+    {-.15f,.9f,.62f, -.06f,.98f,.64f, 25,20,25}, {.06f,.9f,.62f, .15f,.98f,.64f, 25,20,25},
+    {-.26f,0,-.45f, -.12f,.4f,-.31f, 100,82,78}, {.12f,0,-.45f, .26f,.4f,-.31f, 100,82,78},
+    {-.26f,0,.06f, -.12f,.4f,.2f, 100,82,78}, {.12f,0,.06f, .26f,.4f,.2f, 100,82,78}};
+static const MobBox cowBoxes[] = {
+    {-.36f,.5f,-.65f, .36f,1.15f,.35f, 130,82,55}, {-.37f,.75f,-.45f, .37f,1.16f,-.1f, 240,235,225},
+    {-.26f,.85f,.35f, .26f,1.35f,.75f, 130,82,55}, {-.2f,.85f,.75f, .2f,1.03f,.82f, 235,175,165},
+    {-.34f,1.27f,.45f, -.26f,1.45f,.55f, 235,225,190}, {.26f,1.27f,.45f, .34f,1.45f,.55f, 235,225,190},
+    {-.19f,1.13f,.75f, -.09f,1.22f,.77f, 25,20,25}, {.09f,1.13f,.75f, .19f,1.22f,.77f, 25,20,25},
+    {-.32f,0,-.58f, -.14f,.5f,-.4f, 95,60,42}, {.14f,0,-.58f, .32f,.5f,-.4f, 95,60,42},
+    {-.32f,0,.1f, -.14f,.5f,.28f, 95,60,42}, {.14f,0,.1f, .32f,.5f,.28f, 95,60,42}};
+static const MobBox chickenBoxes[] = {
+    {-.22f,.2f,-.28f, .22f,.55f,.18f, 248,248,245}, {-.28f,.3f,-.2f, -.22f,.48f,.08f, 225,225,220},
+    {.22f,.3f,-.2f, .28f,.48f,.08f, 225,225,220}, {-.15f,.45f,.1f, .15f,.82f,.34f, 250,250,247},
+    {-.08f,.58f,.34f, .08f,.67f,.46f, 245,170,35}, {-.04f,.49f,.34f, .04f,.58f,.38f, 215,45,45},
+    {-.05f,.82f,.14f, .05f,.9f,.28f, 215,45,45},
+    {-.12f,.7f,.34f, -.06f,.76f,.36f, 25,20,25}, {.06f,.7f,.34f, .12f,.76f,.36f, 25,20,25},
+    {-.14f,0,-.04f, -.06f,.2f,.04f, 240,150,30}, {.06f,0,-.04f, .14f,.2f,.04f, 240,150,30}};
+static const MobBox fishBoxes[] = {
+    {-.09f,.06f,-.2f, .09f,.32f,.2f, 245,135,35}, {-.06f,.1f,.2f, .06f,.28f,.3f, 245,135,35},
+    {-.095f,.06f,-.03f, .095f,.32f,.05f, 250,250,250}, {-.02f,.1f,-.3f, .02f,.28f,-.2f, 235,100,25},
+    {-.02f,.04f,-.4f, .02f,.34f,-.3f, 235,100,25}, {-.02f,.32f,-.1f, .02f,.4f,.08f, 235,100,25},
+    {-.1f,.22f,.12f, -.09f,.27f,.18f, 20,20,30}, {.09f,.22f,.12f, .1f,.27f,.18f, 20,20,30}};
+static const MobBox blueFishBoxes[] = {
+    {-.09f,.06f,-.2f, .09f,.32f,.2f, 60,140,230}, {-.06f,.1f,.2f, .06f,.28f,.3f, 60,140,230},
+    {-.095f,.06f,-.03f, .095f,.32f,.05f, 250,250,250}, {-.02f,.1f,-.3f, .02f,.28f,-.2f, 245,205,50},
+    {-.02f,.04f,-.4f, .02f,.34f,-.3f, 245,205,50}, {-.02f,.32f,-.1f, .02f,.4f,.08f, 245,205,50},
+    {-.1f,.22f,.12f, -.09f,.27f,.18f, 20,20,30}, {.09f,.22f,.12f, .1f,.27f,.18f, 20,20,30}};
+static const MobBox axolotlBoxes[] = {
+    {-.14f,.06f,-.3f, .14f,.26f,.16f, 248,170,195}, {-.2f,.08f,.16f, .2f,.34f,.42f, 250,180,202},
+    {-.03f,.08f,-.58f, .03f,.28f,-.3f, 235,130,165},
+    {-.3f,.26f,.2f, -.2f,.32f,.28f, 215,60,120}, {.2f,.26f,.2f, .3f,.32f,.28f, 215,60,120},
+    {-.29f,.16f,.2f, -.2f,.22f,.28f, 215,60,120}, {.2f,.16f,.2f, .29f,.22f,.28f, 215,60,120},
+    {-.13f,.22f,.42f, -.07f,.28f,.44f, 30,20,35}, {.07f,.22f,.42f, .13f,.28f,.44f, 30,20,35},
+    {-.24f,0,.02f, .24f,.08f,.1f, 235,140,170}, {-.24f,0,-.24f, .24f,.08f,-.16f, 235,140,170}};
+static const MobBox zombieBoxes[] = { // ragged coat, messy hair, one eye bigger, uneven arms
+    {-.22f,0,-.12f, -.02f,.7f,.12f, 92,74,58}, {.02f,.1f,-.12f, .22f,.7f,.12f, 92,74,58},
+    {.04f,0,-.1f, .2f,.1f,.14f, 135,165,120}, {-.27f,.7f,-.15f, .27f,1.35f,.15f, 118,62,66},
+    {-.07f,.7f,.15f, .07f,1.22f,.17f, 196,184,150}, {-.42f,1.12f,-.1f, -.27f,1.3f,.55f, 135,165,120},
+    {.27f,.72f,-.08f, .42f,1.32f,.1f, 135,165,120}, {-.25f,1.35f,-.23f, .25f,1.78f,.23f, 145,176,128},
+    {-.27f,1.72f,-.25f, .27f,1.88f,.18f, 55,45,48}, {-.17f,1.52f,.23f, -.04f,1.66f,.25f, 250,235,120},
+    {.07f,1.55f,.23f, .15f,1.63f,.25f, 30,25,30}, {-.12f,1.4f,.23f, .1f,1.45f,.25f, 60,45,45}};
+#include "newmobs.h"
+struct Model { const MobBox *box; int n; };
+#define MODEL(a) {a, (int)(sizeof(a) / sizeof(a[0]))}
+static const Model models[KINDS] = {{nullptr, 0}, MODEL(zombieBoxes), MODEL(spiderBoxes), MODEL(skeletonBoxes), 
+                                    MODEL(pigBoxes), MODEL(sheepBoxes), MODEL(cowBoxes), MODEL(chickenBoxes), MODEL(fishBoxes), MODEL(blueFishBoxes), MODEL(axolotlBoxes),
+    MODEL(armadilloBoxes), MODEL(camelBoxes), MODEL(catBoxes), MODEL(wildcatBoxes), MODEL(donkeyBoxes), MODEL(horseBoxes), MODEL(muleBoxes), MODEL(bonehorseBoxes), MODEL(frogBoxes), MODEL(blossomcowBoxes), MODEL(parrotBoxes), MODEL(rabbitBoxes), MODEL(turtleBoxes), MODEL(snowmanBoxes), MODEL(mossbackBoxes), MODEL(hopperBoxes), MODEL(farmerBoxes), MODEL(peddlerBoxes), MODEL(batBoxes), MODEL(mothBoxes), MODEL(codBoxes), MODEL(salmonBoxes), MODEL(pufferBoxes), MODEL(tadpoleBoxes), MODEL(squidBoxes), MODEL(glowsquidBoxes)};
+const int MAXMOB = 18;
+const int MAXBOX = 32;
+// pixel clothes take more vertices, so only FANCY villagers get them at once. Extra ones wear plain colors
+const int FANCY = 3, FANCYV = 6500;
+const int MOBV = (MAXMOB - FANCY) * MAXBOX * 36 + FANCY * FANCYV;
+static_assert(FANCYV >= MAXBOX * 36, "a plain villager must also fit");
+static_assert(sizeof(farmerBoxes) / sizeof(MobBox) <= MAXBOX && sizeof(peddlerBoxes) / sizeof(MobBox) <= MAXBOX, "raise MAXBOX");
+static Mob mobs[MAXMOB];
+static float spawnWait = 5;
+
+static void clearMobs() {
+    memset(mobs, 0, sizeof(mobs));
+    spawnWait = 8;
+}
+static void spawnMob(int type, const float *p) {
+    for (int i = 0; i < MAXMOB; i++) {
+        if (mobs[i].alive) continue;
+        float a = (rand() % 628) / 100.0f, far = 9 + rand() % 7;
+        float x = p[0] + sinf(a) * far, z = p[2] + cosf(a) * far;
+        if (x < 1 || z < 1 || x >= W - 1 || z >= D - 1) return;
+        int y = inNether ? 16 : H - 1; // start below the Nether roof
+        while (y > 0 && !get((int)x, y, (int)z)) y--;
+        int under = get((int)x, y, (int)z);
+        bool netherGround = under == NEWBLOCK + 6 || under == NEWBLOCK + 7;
+        if (under != GRASS && under != DIRT && under != SAND && under != STONE && !netherGround) return; // not in water or on roofs
+        if (blocked(x, y + 1.01f, z)) return;
+        mobs[i] = {true, type, x, y + 1.01f, z, 0, (rand() % 628) / 100.0f, 1, 0, mobHp[type]};
+        return;
+    }
+}
+// puts a fish or axolotl into water near the player, if there is any
+static void spawnSwimmer(const float *p) {
+    for (int i = 0; i < MAXMOB; i++) {
+        if (mobs[i].alive) continue;
+        for (int tries = 0; tries < 40; tries++) {
+            float a = (rand() % 628) / 100.0f, far = 4 + rand() % 14;
+            float x = p[0] + sinf(a) * far, z = p[2] + cosf(a) * far;
+            if (x < 1 || z < 1 || x >= W - 1 || z >= D - 1) continue;
+            int y = H - 1;
+            while (y > 0 && !get((int)x, y, (int)z)) y--;
+            if (get((int)x, y, (int)z) != WATER) continue;
+            int pickFish = rand() % 9; // the first three, then the six new ones
+            int type = pickFish < 3 ? FISH + pickFish : COD + pickFish - 3;
+            mobs[i] = {true, type, x, y + 0.3f, z, 0, (rand() % 628) / 100.0f, 0, 0, mobHp[type]};
+            return;
+        }
+        return;
+    }
+}
+static bool inWater(float x, float y, float z) { return isWet(get((int)floorf(x), (int)floorf(y), (int)floorf(z))); }
+// moves every mob and returns how much damage the player takes. diff: 0 no monsters, 1 easy, 2 normal, 3 hard
+// attacker is set to the kind of mob that hit you
+static int updateMobs(float dt, const float *p, int diff, bool night, int &attacker) {
+    int slimes = 0, monsters = 0, animals = 0, swimmers = 0, damage = 0;
+    for (int i = 0; i < MAXMOB; i++) {
+        if (!mobs[i].alive) continue;
+        if (mobs[i].type == SLIME) slimes++;
+        else if (hostile(mobs[i].type)) monsters++;
+        else if (swims(mobs[i].type)) swimmers++;
+        else animals++;
+    }
+    if ((spawnWait -= dt) <= 0) {
+        spawnWait = 6 - diff;
+        if (inNether) { // only monsters live here
+            if (diff && monsters < diff + 3) spawnMob(rand() % 2 ? ZOMBIE : SPIDER + rand() % 2, p);
+        } else {
+        if (swimmers < 5) spawnSwimmer(p);
+        if (diff && night && monsters < diff + 3) spawnMob(rand() % 2 ? ZOMBIE : SPIDER + rand() % 2, p);
+        else if (!night && animals < 8) {
+            // only animals that spawn by themselves in Minecraft, mostly farm animals
+            static const int farm[4] = {PIG, SHEEP, COW, CHICKEN};
+            static const int wild[10] = {RABBIT, HORSE, DONKEY, FROG, TURTLE, PARROT, CAT, WILDCAT, ARMADILLO, CAMEL};
+            spawnMob(rand() % 4 ? farm[rand() % 4] : wild[rand() % 10], p);
+        }
+        else if (diff && slimes < 2) spawnMob(SLIME, p);
+        if (night && rand() % 8 == 0 && animals < 8) spawnMob(BAT, p);
+        }
+    }
+    for (int i = 0; i < MAXMOB; i++) {
+        Mob &m = mobs[i];
+        if (!m.alive) continue;
+        bool bad = hostile(m.type);
+        if (bad && (!diff || (m.type != SLIME && !night))) { m.alive = false; continue; } // monsters leave by morning
+        if (m.cool > 0) m.cool -= dt;
+        if (m.hurt > 0) m.hurt -= dt;
+        float dx = p[0] - m.x, dz = p[2] - m.z, dist = sqrtf(dx * dx + dz * dz);
+        if (dist > 26) { m.alive = false; continue; }
+        if (bad && dist < 12) m.yaw = atan2f(dx, dz);
+        else if (rand() % 120 == 0) m.yaw = (rand() % 628) / 100.0f; // wander
+        if (swims(m.type)) { // swim around, turning back at the shore
+            if (!inWater(m.x, m.y, m.z)) { m.alive = false; continue; } // its water is gone
+            float swim = (m.hurt > 0 ? 2.5f : m.type == AXOLOTL ? 0.5f : 1.0f) * dt;
+            float sx = m.x + sinf(m.yaw) * swim, sz = m.z + cosf(m.yaw) * swim;
+            if (inWater(sx + sinf(m.yaw) * 0.4f, m.y, sz + cosf(m.yaw) * 0.4f)) { m.x = sx; m.z = sz; }
+            else m.yaw = (rand() % 628) / 100.0f;
+            continue;
+        }
+        if (flies(m.type)) { // flutter about a block above the ground
+            float fly = (m.hurt > 0 ? 2.5f : 1.0f) * dt;
+            float fx = m.x + sinf(m.yaw) * fly, fz = m.z + cosf(m.yaw) * fly;
+            if (!blocked(fx, m.y, fz)) { m.x = fx; m.z = fz; }
+            else m.yaw = (rand() % 628) / 100.0f;
+            float fy = m.y + (blocked(m.x, m.y - 1.2f, m.z) ? 0.8f : -0.8f) * dt;
+            if (fy < H - 2 && !blocked(m.x, fy, m.z)) m.y = fy;
+            continue;
+        }
+        bool ground = blocked(m.x, m.y - 0.1f, m.z);
+        float speed = 0.6f; // animals stroll
+        if (m.type == SLIME) speed = ground ? 0 : 1.8f; // slimes only move mid-hop
+        else if (m.type == ZOMBIE) speed = 1.3f + diff * 0.2f;
+        else if (m.type == SPIDER) speed = 1.9f + diff * 0.2f;
+        else if (m.type == SKELETON) speed = 1.2f + diff * 0.2f;
+        else if (m.hurt > 0) speed = 2.5f; // a hit animal hurries off
+        if (m.type == ZOMBIE || m.type == SKELETON) { // a missing leg slows it down
+            if (m.lost & 1u) speed *= 0.6f;
+            if (m.lost & 2u) speed *= 0.6f;
+        }
+        if (bad && dist < 0.8f) speed = 0;
+        if (m.type == SLIME && ground && m.vy <= 0 && rand() % 40 == 0) m.vy = 6;
+        float nx = m.x + sinf(m.yaw) * speed * dt, nz = m.z + cosf(m.yaw) * speed * dt;
+        if (m.type == FARMER || m.type == PEDDLER) { // heads turn, like in Minecraft
+            if (dist < 6) { // watch the player, as far as a neck can turn
+                float turn = remainderf(atan2f(dx, dz) - m.yaw, 6.2832f);
+                m.lookYaw = turn < -1.3f ? -1.3f : turn > 1.3f ? 1.3f : turn;
+                float tilt = -atan2f(p[1] - m.y, dist); // eyes are about as high as yours
+                m.lookTilt = tilt < -0.6f ? -0.6f : tilt > 0.6f ? 0.6f : tilt;
+                if (fabsf(turn) > 2.0f) m.lookYaw = m.lookTilt = 0; // you're behind them
+            } else if (rand() % 90 == 0) { // now and then look at something else
+                m.lookYaw = (rand() % 200 - 100) / 100.0f;
+                m.lookTilt = (rand() % 50 - 20) / 100.0f;
+            }
+            // every few seconds they look down at the ground for a moment, even when you're near
+            if (m.peek > 0) { m.peek -= dt; m.lookTilt = 0.65f; }
+            else if (rand() % 200 == 0) m.peek = 1.2f;
+            else if (dist >= 6 && m.lookTilt > 0.5f) m.lookTilt = 0; // look back up
+            float ease = dt * 6 > 1 ? 1 : dt * 6;
+            m.headYaw += (m.lookYaw - m.headYaw) * ease;
+            m.headTilt += (m.lookTilt - m.headTilt) * ease;
+        }
+        bool bumped = false;
+        float oldX = m.x, oldZ = m.z;
+        if (!blocked(nx, m.y, m.z)) m.x = nx; else bumped = true;
+        if (!blocked(m.x, m.y, nz)) m.z = nz; else bumped = true;
+        if (bumped && ground) m.vy = 7; // hop up one block
+        m.stride = fabsf(m.x - oldX) + fabsf(m.z - oldZ) > 0.001f ? fmodf(m.stride + dt * (m.hurt > 0 ? 9 : 6), 6.2832f) : 0;
+        m.vy -= ((m.type == CHICKEN || m.type == PARROT) && m.vy < 0 ? 6 : 20) * dt; // chickens flutter down
+        float ny = m.y + m.vy * dt;
+        if (ny < H - 2 && !blocked(m.x, ny, m.z)) m.y = ny;
+        else m.vy = 0;
+        if (bad && dist < 1.1f && fabsf(p[1] - m.y) < 1.4f && m.cool <= 0) {
+            damage += m.type == ZOMBIE || m.type == SKELETON ? diff + 1 : diff == 3 ? 2 : 1;
+            attacker = m.type;
+            m.cool = 1.3f;
+        }
+    }
+    return damage;
+}
+// ---- Limb Pop add-on: hits knock blocky pieces off zombies and skeletons ----
+#define LIMB_FILE "sdmc:/3ds/BlockWorld3D/limbpop.on"
+static int limbState = -1; // -1 = not checked yet
+static bool limbPopOn() {
+    if (limbState < 0) {
+        FILE *f = fopen(LIMB_FILE, "rb");
+        limbState = f != nullptr;
+        if (f) fclose(f);
+    }
+    return limbState == 1;
+}
+static bool setLimbPop(bool on) {
+    if (on) {
+        FILE *f = fopen(LIMB_FILE, "wb");
+        if (!f) return false;
+        fclose(f);
+    } else remove(LIMB_FILE);
+    limbState = on;
+    return true;
+}
+// Mob::lost has one bit per model box that is gone. returns what popped off, or null
+static const char *popLimb(Mob &m) {
+    if (!limbPopOn() || (m.type != ZOMBIE && m.type != SKELETON)) return nullptr;
+    const unsigned limb[4] = {1u << 5, 1u << 6, 1u << 0, m.type == ZOMBIE ? 6u : 2u}; // two arms, two legs
+    int left[4], n = 0;
+    for (int i = 0; i < 4; i++)
+        if (!(m.lost & limb[i])) left[n++] = i;
+    if (!n) return nullptr;
+    int i = left[rand() % n];
+    m.lost |= limb[i];
+    return i < 2 ? "an arm" : "a leg";
+}
+// the mob in the crosshair, or -1
+static int aimedMob(const float *eye, const float *aim, float reach) {
+    int best = -1;
+    for (int i = 0; i < MAXMOB; i++) {
+        if (!mobs[i].alive) continue;
+        float c[3] = {mobs[i].x - eye[0], mobs[i].y - eye[1], mobs[i].z - eye[2]};
+        for (float t = 0.3f; t < reach; t += 0.15f) {
+            float x = aim[0] * t - c[0], y = aim[1] * t - c[1], z = aim[2] * t - c[2];
+            if (x * x + z * z < 0.25f && y > 0 && y < mobTall[mobs[i].type]) { best = i; reach = t; }
+        }
+    }
+    return best;
+}
+// builds the little box models, returns the number of vertices
+static int mobFrom[MAXMOB + 1]; // where each mob's corners start, for its shadow
+static int mobMesh(Vtx *v) {
+    int n = 0, fancy = 0;
+    for (int i = 0; i < MAXMOB; i++) {
+        mobFrom[i] = n;
+        const Mob &m = mobs[i];
+        if (!m.alive) continue;
+        float s = sinf(m.yaw), c = cosf(m.yaw);
+        float swing = sinf(m.stride) * 0.7f; // the same swing as your character's
+        bool clothes = (m.type == FARMER || m.type == PEDDLER) && fancy++ < FANCY;
+        const ClothArt *art = nullptr; // the picture on the box being built
+        auto box = [&](float x0, float y0, float z0, float x1, float y1, float z1, int tile, int r = 255, int g = 255, int b = 255, int part = 0) {
+            // legs turn at the hips, arms at the shoulders; opposite sides go opposite ways
+            float pivot = part < 3 ? 0.675f : part < 5 ? 1.24f : 1.36f; // the head nods at the neck
+            float angle = part == 5 ? m.headTilt : part == 1 || part == 4 ? -swing : part ? swing : 0;
+            float as = sinf(angle), ac = cosf(angle);
+            const float lo[3] = {x0, y0, z0}, hi[3] = {x1, y1, z1};
+            const int uv[6][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}};
+            for (int f = 0; f < 6; f++) {
+                int axis = f / 2, a1 = (axis + 1) % 3, a2 = (axis + 2) % 3;
+                u8 light = axis == 1 ? (f & 1 ? 255 : 140) : axis == 0 ? 205 : 175;
+                int dim = m.hurt > 0 ? 3 : 1; // flashes red when hit
+                int cells[3] = {art ? art->cols : 1, art ? 12 : 1, 1}; // pixels along x, y, z
+                int nu = cells[a1], nv = cells[a2];
+                for (int i = 0; i < nu; i++)
+                for (int j = 0; j < nv; j++) {
+                    int cr = r, cg = g, cb = b;
+                    if (art) {
+                        int at[3] = {0, 0, 0};
+                        at[a1] = i; at[a2] = j;
+                        int col = axis == 0 ? (f & 1 ? art->cols - 1 : 0) : f == 4 ? art->cols - 1 - at[0] : at[0];
+                        int row = axis == 1 ? (f & 1 ? 0 : 11) : 11 - at[1];
+                        char ch = (f == 4 ? art->back : art->front)[row][col];
+                        for (auto &k : clothColors)
+                            if (k.ch == ch) { cr = k.r; cg = k.g; cb = k.b; }
+                    }
+                    for (int q = 0; q < 6; q++) {
+                        float pt[3];
+                        pt[axis] = (f & 1) ? hi[axis] : lo[axis];
+                        pt[a1] = lo[a1] + (hi[a1] - lo[a1]) * (i + uv[q][0]) / nu;
+                        pt[a2] = lo[a2] + (hi[a2] - lo[a2]) * (j + uv[q][1]) / nv;
+                        if (part) {
+                            float dy = pt[1] - pivot, pz = pt[2];
+                            pt[1] = pivot + dy * ac - pz * as;
+                            pt[2] = dy * as + pz * ac;
+                        }
+                        if (part == 5) { // and turns left and right
+                            float hx = pt[0], hz = pt[2];
+                            pt[0] = hx * cosf(m.headYaw) + hz * sinf(m.headYaw);
+                            pt[2] = hz * cosf(m.headYaw) - hx * sinf(m.headYaw);
+                        }
+                        v[n++] = {m.x + pt[0] * c + pt[2] * s, m.y + pt[1], m.z - pt[0] * s + pt[2] * c,
+                                  (tile % 4 * 16 + 0.01f + uv[q][0] * 15.98f) / 64,
+                                  1 - (tile / 4 * 16 + 0.01f + uv[q][1] * 15.98f) / 256, (u8)(light * cr / 255), (u8)(light * cg / 255 / dim), (u8)(light * cb / 255 / dim), 0};
+                    }
+                }
+            }
+        };
+        if (models[m.type].n) { // new mobs: tinted white tile
+            for (int k = 0; k < models[m.type].n; k++) {
+                if (k < 32 && (m.lost >> k & 1)) continue; // popped off
+                const MobBox &q = models[m.type].box[k];
+                art = clothes && q.art ? &clothArt[q.art - 1] : nullptr;
+                box(q.x0, q.y0, q.z0, q.x1, q.y1, q.z1, 23, q.r, q.g, q.b, q.part);
+            }
+        } else {
+            box(-0.4f, 0, -0.4f, 0.4f, 0.7f, 0.4f, 0);
+            box(-0.24f, 0.36f, 0.4f, -0.1f, 0.5f, 0.42f, 20);    // eyes and mouth
+            box(0.1f, 0.36f, 0.4f, 0.24f, 0.5f, 0.42f, 20);
+            box(-0.08f, 0.18f, 0.4f, 0.08f, 0.24f, 0.42f, 20);
+        }
+    }
+    mobFrom[MAXMOB] = n;
+    return n;
+}
+}
