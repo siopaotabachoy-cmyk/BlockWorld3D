@@ -1,0 +1,178 @@
+#pragma once
+// Sweet Potato Cat: grow it, cook it, feed a cat, and the add-on's own animation plays. Include after pets.h
+#include <zlib.h>
+#include "sweetcatdata.h"
+
+namespace bw {
+const int SWEET_PLOTS = 48, SWEET_FRAMES = 110, SWEET_PICK = 5; // seedPick 5 = sweet potato
+const float SWEET_RIPE = 90, SWEET_TIME = 3.7f;
+struct SweetPlot { int used, x, y, z; float grown; };
+struct SweetSave { int raw, cooked; SweetPlot plot[SWEET_PLOTS]; };
+static SweetSave sweet;
+static bool sweetOn = false; // the add-on was bought
+static Pet *sweetPet = nullptr; // the cat that is eating
+static float sweetAt = 0;
+static C3D_Tex sweetTex[3];
+static bool sweetReady = false;
+static Vtx *sweetQuads = nullptr;
+static bool sweetWant = false; // the seeds were tapped in the inventory
+static void sweetIcon(int cooked, float x, float y) { // 24 x 24
+    for (int i = 0; i < 256; i++) {
+        const unsigned char *c = sweetIcons[cooked] + i * 4;
+        if (c[3] > 127) C2D_DrawRectSolid(x + i % 16 * 1.5f, y + i / 16 * 1.5f, 0, 1.5f, 1.5f, C2D_Color32(c[0], c[1], c[2], 255));
+    }
+}
+
+static bool sweetUnpack(C3D_Tex &t, int size, const unsigned char *data, unsigned len) {
+    if (!C3D_TexInit(&t, size, size, GPU_RGBA4)) return false;
+    uLongf out = size * size * 2;
+    if (uncompress((Bytef *)t.data, &out, data, len) != Z_OK) { C3D_TexDelete(&t); return false; }
+    C3D_TexSetFilter(&t, size > 64 ? GPU_LINEAR : GPU_NEAREST, size > 64 ? GPU_LINEAR : GPU_NEAREST);
+    C3D_TexFlush(&t);
+    return true;
+}
+static void sweetPath(char *out, size_t size, unsigned seed) { snprintf(out, size, "sdmc:/3ds/BlockWorld3D/w%u.sweet", seed); }
+static void loadSweet(unsigned seed) {
+    sweetPet = nullptr;
+    memset(&sweet, 0, sizeof(sweet));
+    FILE *own = fopen(PACKS_DIR "/Sweet Potato Cat/mob2.bin", "rb");
+    sweetOn = own != nullptr;
+    if (own) fclose(own);
+    if (!sweetOn) return;
+    char path[64];
+    sweetPath(path, sizeof(path), seed);
+    bool ok = false;
+    if (FILE *f = fopen(path, "rb")) { ok = fread(&sweet, sizeof(sweet), 1, f) == 1; fclose(f); }
+    if (!ok) { memset(&sweet, 0, sizeof(sweet)); sweet.raw = 4; } // a few to start your first patch
+    if (!sweetReady) { // loaded once and kept
+        const unsigned char *data[3] = {sweetAnim0, sweetAnim1, sweetCrop};
+        const unsigned len[3] = {sizeof(sweetAnim0), sizeof(sweetAnim1), sizeof(sweetCrop)};
+        int made = 0;
+        while (made < 3 && sweetUnpack(sweetTex[made], made < 2 ? 1024 : 64, data[made], len[made])) made++;
+        if (made == 3) sweetQuads = (Vtx *)linearAlloc((SWEET_PLOTS * 24 + 12) * sizeof(Vtx));
+        sweetReady = sweetQuads != nullptr;
+        if (!sweetReady)
+            while (made) C3D_TexDelete(&sweetTex[--made]);
+    }
+}
+static void saveSweet(unsigned seed) {
+    if (!sweetOn) return;
+    char path[64];
+    sweetPath(path, sizeof(path), seed);
+    if (FILE *f = fopen(path, "wb")) { fwrite(&sweet, sizeof(sweet), 1, f); fclose(f); }
+}
+static SweetPlot *sweetPlotAt(int x, int y, int z) {
+    for (SweetPlot &s : sweet.plot)
+        if (s.used && s.x == x && s.y == y && s.z == z) return &s;
+    return nullptr;
+}
+static bool isCat(const Pet &p) {
+    if (&p == &pets[PET_TYPES + 3]) return true; // Mochi
+    char low[sizeof(p.name)] = "";
+    for (int i = 0; i < (int)sizeof(low) - 1 && p.name[i]; i++) low[i] = tolower((unsigned char)p.name[i]);
+    return !p.still && strstr(low, "cat");
+}
+// START on farmland: harvest, check or plant. true = the button was used
+static bool sweetUse(const int *soil, int pick, bool creative, char *msg, size_t size) {
+    if (!sweetOn) return false;
+    const int x = soil[0], y = soil[1] + 1, z = soil[2];
+    if (SweetPlot *s = sweetPlotAt(x, y, z)) {
+        if (s->grown < SWEET_RIPE) snprintf(msg, size, "Sweet potato: %d%% grown", (int)(s->grown * 100 / SWEET_RIPE));
+        else {
+            const int got = 2 + rand() % 3; // 2 to 4, like the add-on
+            sweet.raw += got;
+            s->used = 0;
+            playSfx(SFX_BREAK);
+            snprintf(msg, size, "Harvested %d sweet potatoes!", got);
+        }
+        return true;
+    }
+    if (pick != SWEET_PICK || y >= H || get(x, y, z)) return false;
+    if (!creative && sweet.raw < 1) { snprintf(msg, size, "No raw sweet potatoes"); return true; }
+    for (SweetPlot &s : sweet.plot)
+        if (!s.used) {
+            s = {1, x, y, z, 0};
+            if (!creative) sweet.raw--;
+            playSfx(SFX_PLACE);
+            snprintf(msg, size, "Planted sweet potato");
+            return true;
+        }
+    snprintf(msg, size, "Too many sweet potato plants");
+    return true;
+}
+static bool sweetCook(char *msg, size_t size) {
+    if (!sweetOn || sweet.raw < 1) return false;
+    sweet.raw--;
+    sweet.cooked++;
+    playSfx(SFX_CRAFT);
+    snprintf(msg, size, "Baked a sweet potato! (%d)", sweet.cooked);
+    return true;
+}
+// A while looking at a cat
+static bool sweetFeed(Pet *p, bool creative, char *msg, size_t size) {
+    if (!sweetOn || !sweetReady || !p || !isCat(*p) || sweetPet) return false;
+    if (!creative && sweet.cooked < 1) { snprintf(msg, size, "Bake a sweet potato first"); return true; }
+    if (!creative) sweet.cooked--;
+    sweetPet = p;
+    p->hidden = true; // the animation takes its place
+    sweetAt = 0;
+    playSfx(SFX_EAT);
+    snprintf(msg, size, "You fed %s", p->name);
+    return true;
+}
+// call only in the normal world
+static void updateSweet(float dt) {
+    if (sweetPet && (sweetAt += dt) >= SWEET_TIME) { sweetPet->hidden = false; sweetPet = nullptr; }
+    if (!sweetOn) return;
+    for (SweetPlot &s : sweet.plot) {
+        if (!s.used) continue;
+        if (get(s.x, s.y - 1, s.z) != FARMLAND || get(s.x, s.y, s.z)) { s.used = 0; sweet.raw++; continue; } // dug up
+        if (s.grown < SWEET_RIPE) s.grown += dt;
+    }
+}
+static void drawSweet(C3D_BufInfo *buffers, Vtx *world, C3D_Tex *worldTex, float camYaw) {
+    if (!sweetReady || !sweetOn) return;
+    int n = 0;
+    auto card = [&](float ax, float az, float bx, float bz, float low, float high, float u0, float u1, float v0, float v1) { // both sides
+        const Vtx a = {ax, low, az, u0, v0, 255, 255, 255, 0}, b = {bx, low, bz, u1, v0, 255, 255, 255, 0},
+                  c = {bx, high, bz, u1, v1, 255, 255, 255, 0}, d = {ax, high, az, u0, v1, 255, 255, 255, 0};
+        const Vtx q[12] = {a, b, c, a, c, d, a, c, b, a, d, c};
+        memcpy(sweetQuads + n, q, sizeof(q));
+        n += 12;
+    };
+    for (const SweetPlot &s : sweet.plot) {
+        if (!s.used) continue;
+        const int stage = s.grown >= SWEET_RIPE ? 3 : (int)(s.grown * 3 / SWEET_RIPE);
+        const float u0 = stage * 0.25f, u1 = u0 + 0.25f;
+        card(s.x + 0.1f, s.z + 0.1f, s.x + 0.9f, s.z + 0.9f, s.y, s.y + 1, u0, u1, 0.75f, 1);
+        card(s.x + 0.1f, s.z + 0.9f, s.x + 0.9f, s.z + 0.1f, s.y, s.y + 1, u0, u1, 0.75f, 1);
+    }
+    const int crops = n;
+    int frame = (int)(sweetAt * 30);
+    frame = frame > SWEET_FRAMES - 1 ? SWEET_FRAMES - 1 : frame;
+    if (sweetPet) { // same size and height as the add-on's particle: 0.92 x 1.44 blocks, facing you
+        const float rx = cosf(camYaw) * 0.46f, rz = -sinf(camYaw) * 0.46f;
+        const int k = frame % 70;
+        const float u = k % 10 * 100 / 1024.0f, v = 1 - k / 10 * 144 / 1024.0f;
+        card(sweetPet->x - rx, sweetPet->z - rz, sweetPet->x + rx, sweetPet->z + rz, sweetPet->y, sweetPet->y + 1.44f,
+             u, u + 100 / 1024.0f, v - 144 / 1024.0f, v);
+    }
+    if (!n) return;
+    GSPGPU_FlushDataCache(sweetQuads, n * sizeof(Vtx));
+    BufInfo_Init(buffers);
+    BufInfo_Add(buffers, sweetQuads, sizeof(Vtx), 3, 0x210);
+    C3D_SetBufInfo(buffers);
+    if (crops) {
+        C3D_TexBind(0, &sweetTex[2]);
+        C3D_DrawArrays(GPU_TRIANGLES, 0, crops);
+    }
+    if (n > crops) {
+        C3D_TexBind(0, &sweetTex[frame / 70]);
+        C3D_DrawArrays(GPU_TRIANGLES, crops, n - crops);
+    }
+    BufInfo_Init(buffers);
+    BufInfo_Add(buffers, world, sizeof(Vtx), 3, 0x210);
+    C3D_SetBufInfo(buffers);
+    C3D_TexBind(0, worldTex);
+}
+}
