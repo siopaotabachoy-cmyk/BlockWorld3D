@@ -454,6 +454,14 @@ static const char *itemArt[ITEMS][16] = {
 static const char *handNames[ITEMS] = {"Pickaxe", "Hoe", "Sticks", "Cooked fish", "Bread", "Baked potato", "Baked apple",
     "Apple", "Cabbage", "Tomato", "Carrot", "Potato", "Raw fish",
     "Sword", "Axe", "Shovel", "Star wand", "Cookie", "Cupcake", "Strawberry", "Donut", "Ice cream", "Cake", "Milk", "Candy", "Firework rocket"};
+// the pickaxe and sword heads take the color of their tier (diamond is the art's own color)
+static const u8 *itemColor(int item, int letter) {
+    static const u8 metal[3][3][3] = {{{190,146,92}, {150,108,62}, {104,72,40}},
+                                      {{176,176,184}, {138,138,146}, {92,92,100}},
+                                      {{244,244,248}, {208,210,216}, {138,140,150}}};
+    const int tier = item == 0 ? upGet(toolsShown, PICK_TIER) : item == 13 ? upGet(toolsShown, SWORD_TIER) : 3;
+    return tier < 3 && letter >= 2 && letter <= 4 ? metal[tier][letter - 2] : itemColors[letter];
+}
 // every pixel becomes a little block, with sides only where the picture ends
 static int itemMesh(Vtx *v, int item) {
     int n = 0;
@@ -465,7 +473,7 @@ static int itemMesh(Vtx *v, int item) {
             if (!solid(x, y)) continue;
             char c = itemArt[item][y][x];
             bool edge = c >= 'A' && c <= 'Z';
-            const u8 *col = edge || c != '.' ? itemColors[c - (edge ? 'A' : 'a')] : itemColors[0];
+            const u8 *col = edge || c != '.' ? itemColor(item, c - (edge ? 'A' : 'a')) : itemColors[0];
             u8 coco[3];
             if (item == 13 && cocoOn()) {
                 for (int k = 0; k < 3; k++) coco[k] = coSword[y * 16 + x] >> (k * 8);
